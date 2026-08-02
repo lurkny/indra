@@ -121,10 +121,7 @@ impl Distributor {
     /// distributor shuts down.
     pub async fn serve_connection(&self, conn: Connection) -> Result<()> {
         let child = conn.remote_id();
-        let mut sub_stream = conn
-            .accept_uni()
-            .await
-            .context("accept subscribe stream")?;
+        let mut sub_stream = conn.accept_uni().await.context("accept subscribe stream")?;
         let mut sub_buf = [0u8; SUBSCRIBE_LEN];
         match sub_stream.read_exact(&mut sub_buf).await {
             Ok(()) => {}
@@ -239,12 +236,39 @@ fn try_peel_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, indra_core::strea
     Ok(Some(buf.split_to(total).freeze()))
 }
 
-/// Receive-side stats: continuity, integrity, and throughput.
-struct Stats {
+/// Per-stream counters (wire format v2: seq is per stream).
+#[derive(Debug, Default)]
+struct StreamStats {
     received: u64,
     gaps: u64,
-    corrupt: u64,
     expected_seq: Option<u64>,
+}
+
+impl StreamStats {
+    fn record(&mut self, seq: u64, stream: &'static str) {
+        self.received += 1;
+        if let Some(expected) = self.expected_seq {
+            if seq > expected {
+                self.gaps += seq - expected;
+                warn!(stream, expected, got = seq, "frame gap");
+            } else if seq < expected {
+                warn!(stream, expected, got = seq, "duplicate or reordered frame");
+            }
+        } else {
+            // First frame of a (new) upstream: set the continuity baseline
+            // here instead of treating the seq jump after a re-parent as a gap.
+            info!(stream, first_seq = seq, "frame baseline set");
+        }
+        self.expected_seq = Some(seq + 1);
+    }
+}
+
+/// Receive-side stats: continuity, integrity, and throughput. Sequence
+/// tracking is per elementary stream (video/audio).
+struct Stats {
+    video: StreamStats,
+    audio: StreamStats,
+    corrupt: u64,
     check: Arc<Mutex<PayloadCheck>>,
     window_start: Instant,
     window_frames: u64,
@@ -254,10 +278,9 @@ struct Stats {
 impl Stats {
     fn new(check: Arc<Mutex<PayloadCheck>>) -> Self {
         Self {
-            received: 0,
-            gaps: 0,
+            video: StreamStats::default(),
+            audio: StreamStats::default(),
             corrupt: 0,
-            expected_seq: None,
             check,
             window_start: Instant::now(),
             window_frames: 0,
@@ -266,20 +289,11 @@ impl Stats {
     }
 
     fn record(&mut self, frame: &Frame) {
-        self.received += 1;
-        if let Some(expected) = self.expected_seq {
-            if frame.seq > expected {
-                self.gaps += frame.seq - expected;
-                warn!(expected, got = frame.seq, "frame gap");
-            } else if frame.seq < expected {
-                warn!(expected, got = frame.seq, "duplicate or reordered frame");
-            }
-        } else {
-            // First frame of a (new) upstream: set the continuity baseline
-            // here instead of treating the seq jump after a re-parent as a gap.
-            info!(first_seq = frame.seq, "frame baseline set");
-        }
-        self.expected_seq = Some(frame.seq + 1);
+        let (stats, name) = match frame.stream {
+            indra_core::stream::Stream::Video => (&mut self.video, "video"),
+            indra_core::stream::Stream::Audio => (&mut self.audio, "audio"),
+        };
+        stats.record(frame.seq, name);
 
         if *self.check.lock().unwrap() == PayloadCheck::Synthetic
             && !verify_synthetic_payload(frame.seq, &frame.payload)
@@ -288,7 +302,11 @@ impl Stats {
             warn!(seq = frame.seq, "corrupt frame payload");
         }
 
-        self.window_frames += 1;
+        // The reporting window is driven by video frames; audio counters
+        // ride along in the same log line.
+        if matches!(frame.stream, indra_core::stream::Stream::Video) {
+            self.window_frames += 1;
+        }
         self.window_bytes += frame.payload.len() as u64;
         if self.window_frames >= 100 {
             self.report("upstream stats");
@@ -298,8 +316,10 @@ impl Stats {
     fn report(&mut self, msg: &'static str) {
         let elapsed = self.window_start.elapsed().as_secs_f64();
         info!(
-            received = self.received,
-            gaps = self.gaps,
+            video_received = self.video.received,
+            video_gaps = self.video.gaps,
+            audio_received = self.audio.received,
+            audio_gaps = self.audio.gaps,
             corrupt = self.corrupt,
             fps = format_args!("{:.1}", self.window_frames as f64 / elapsed),
             kibps = format_args!("{:.1}", self.window_bytes as f64 / elapsed / 1024.0),
@@ -314,7 +334,15 @@ impl Stats {
         if self.window_frames > 0 {
             self.report("upstream stats (final)");
         }
-        info!(%parent, received = self.received, gaps = self.gaps, corrupt = self.corrupt, "upstream ended");
+        info!(
+            %parent,
+            video_received = self.video.received,
+            video_gaps = self.video.gaps,
+            audio_received = self.audio.received,
+            audio_gaps = self.audio.gaps,
+            corrupt = self.corrupt,
+            "upstream ended"
+        );
     }
 }
 
@@ -327,6 +355,7 @@ mod tests {
         Frame {
             seq,
             timestamp_ms: 0,
+            stream: indra_core::stream::Stream::Video,
             payload: Bytes::copy_from_slice(payload),
         }
         .encode()
@@ -344,7 +373,10 @@ mod tests {
         assert_eq!(try_peel_frame(&mut buf).unwrap(), None);
         // Rest of the payload: one frame, buffer drained.
         buf.extend_from_slice(&wire[wire.len() - 2..]);
-        assert_eq!(try_peel_frame(&mut buf).unwrap().as_deref(), Some(&wire[..]));
+        assert_eq!(
+            try_peel_frame(&mut buf).unwrap().as_deref(),
+            Some(&wire[..])
+        );
         assert!(buf.is_empty());
     }
 

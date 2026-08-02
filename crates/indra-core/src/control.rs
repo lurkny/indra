@@ -77,6 +77,9 @@ mod tests {
         };
         let bytes = encode(&message).unwrap();
         let decoded = decode(&bytes).unwrap();
-        assert!(matches!(decoded, ControlMessage::Announce { capacity: 8, .. }));
+        assert!(matches!(
+            decoded,
+            ControlMessage::Announce { capacity: 8, .. }
+        ));
     }
 }
