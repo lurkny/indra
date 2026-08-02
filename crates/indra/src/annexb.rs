@@ -11,8 +11,9 @@
 
 use std::{io, ops::Range, path::Path, time::Duration};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use indra_core::stream::{Codec, Frame, StreamHeader};
+use tracing::info;
 
 use crate::source::{FrameSource, now_ms};
 
@@ -47,7 +48,9 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
 
     for (sc_off, nal) in &nals {
         let sc_off = *sc_off;
-        let Some(&header) = data.get(nal.start) else { continue };
+        let Some(&header) = data.get(nal.start) else {
+            continue;
+        };
         let nal_type = header & 0x1F;
 
         if nal_type == NAL_SPS && sps.is_empty() {
@@ -59,9 +62,7 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
 
         let starts_new = match nal_type {
             NAL_AUD => true,
-            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => {
-                first_mb_in_slice(&data[nal.clone()]) == Some(0)
-            }
+            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => first_mb_in_slice(&data[nal.clone()]) == Some(0),
             _ => false,
         };
 
@@ -102,21 +103,10 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
 /// next start code (or EOF), including any trailing zero bytes.
 pub(crate) fn find_nals(data: &[u8]) -> Vec<(usize, Range<usize>)> {
     let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                starts.push((i, 3));
-                i += 3;
-                continue;
-            }
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, 4));
-                i += 4;
-                continue;
-            }
-        }
-        i += 1;
+    let mut from = 0;
+    while let Some((off, sc_len)) = find_start_code(data, from) {
+        starts.push((off, sc_len));
+        from = off + sc_len;
     }
     starts
         .iter()
@@ -128,11 +118,188 @@ pub(crate) fn find_nals(data: &[u8]) -> Vec<(usize, Range<usize>)> {
         .collect()
 }
 
+/// Finds the next Annex B start code (`00 00 01` or `00 00 00 01`) at or
+/// after `from`. Returns (offset, start-code length).
+fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Reads `first_mb_in_slice` (the first `ue(v)` of the slice header) from a
 /// slice NAL. `nal` starts at the NAL header byte.
 pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     let rbsp = ebsp_to_rbsp(&nal[1..]);
     BitReader::new(&rbsp).read_ue()
+}
+
+/// Incremental Annex B AU splitter for live streams (e.g. stdin ingest).
+///
+/// Feed arbitrary byte chunks with [`AuSplitter::feed`]; a complete AU is
+/// emitted as soon as the *next* AU's boundary start code becomes visible.
+/// Boundary rules match [`parse_annexb`]: an AUD or a slice with
+/// `first_mb_in_slice == 0` starts a new AU; non-VCL NALs attach to the AU
+/// they precede — for a live stream this simply means everything up to the
+/// boundary start code is emitted as one AU. Start codes split across
+/// chunk boundaries are handled; SPS/PPS are captured as they pass by (see
+/// [`AuSplitter::take_codec_change`]).
+#[derive(Debug, Default)]
+pub struct AuSplitter {
+    /// Unprocessed bytes (current AU in progress + scanning tail).
+    buf: BytesMut,
+    /// Where the current AU starts; `None` before the first start code.
+    au_start: Option<usize>,
+    /// Resume position for start-code scanning. Only ever advances past
+    /// fully processed start codes, so codes are never classified twice
+    /// and split codes are re-found once complete.
+    scan_from: usize,
+    /// Start of the last fully processed start code (offset + length).
+    last_sc: Option<(usize, usize)>,
+    /// Whether the current AU contains a slice (i.e. is a real AU).
+    has_slices: bool,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+    codec_changed: bool,
+}
+
+impl AuSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one chunk of the live stream. Returns the AUs completed by it
+    /// (usually zero or one; large chunks can complete several).
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(chunk);
+        let mut emitted_ranges = Vec::new();
+
+        while let Some((sc_off, sc_len)) = find_start_code(&self.buf, self.scan_from) {
+            // Classifying needs at least the NAL header byte; slice NALs
+            // need a few more for first_mb_in_slice. Wait for more data.
+            let Some(&header) = self.buf.get(sc_off + sc_len) else {
+                break;
+            };
+            let nal_type = header & 0x1F;
+            let starts_new = match nal_type {
+                NAL_AUD => true,
+                NAL_SLICE_IDR | NAL_SLICE_NON_IDR => {
+                    match first_mb_in_slice(&self.buf[sc_off + sc_len..]) {
+                        Some(first_mb) => first_mb == 0,
+                        // Probably truncated; wait for more bytes.
+                        None => break,
+                    }
+                }
+                _ => false,
+            };
+
+            // The previous NAL is now known to be complete; capture SPS/PPS.
+            if let Some((prev_off, prev_len)) = self.last_sc {
+                let prev = &self.buf[prev_off + prev_len..sc_off];
+                if let Some(&prev_header) = prev.first() {
+                    match prev_header & 0x1F {
+                        NAL_SPS if self.sps.as_deref() != Some(prev) => {
+                            self.sps = Some(prev.to_vec());
+                            self.codec_changed = true;
+                        }
+                        NAL_PPS if self.pps.as_deref() != Some(prev) => {
+                            self.pps = Some(prev.to_vec());
+                            self.codec_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            match self.au_start {
+                None => self.au_start = Some(sc_off),
+                Some(au_start) if starts_new && self.has_slices => {
+                    emitted_ranges.push(au_start..sc_off);
+                    self.au_start = Some(sc_off);
+                    self.has_slices = false;
+                }
+                _ => {}
+            }
+            if nal_type == NAL_SLICE_IDR || nal_type == NAL_SLICE_NON_IDR {
+                self.has_slices = true;
+            }
+            self.last_sc = Some((sc_off, sc_len));
+            self.scan_from = sc_off + sc_len;
+        }
+
+        // Materialize the completed AUs (slices of the buffer, zero-copy),
+        // then drain the processed prefix.
+        let mut emitted = Vec::with_capacity(emitted_ranges.len());
+        let mut consumed = 0;
+        for range in emitted_ranges {
+            let au = self.buf.split_to(range.end - consumed).freeze();
+            emitted.push(au.slice(range.start - consumed..));
+            consumed = range.end;
+        }
+        self.scan_from -= consumed;
+        self.last_sc = self.last_sc.map(|(off, len)| (off - consumed, len));
+        self.au_start = self.au_start.map(|start| start - consumed);
+        if let Some(au_start) = self.au_start.filter(|s| *s > 0) {
+            self.buf.advance(au_start);
+            self.scan_from -= au_start;
+            self.last_sc = self.last_sc.map(|(off, len)| (off - au_start, len));
+            self.au_start = Some(0);
+        }
+        emitted
+    }
+
+    /// Flushes the final AU at end of stream. Call on EOF; the splitter
+    /// must not be used afterwards.
+    pub fn finish(&mut self) -> Vec<Bytes> {
+        let mut emitted = Vec::new();
+        if self.has_slices
+            && let Some(au_start) = self.au_start
+        {
+            // Capture a trailing SPS/PPS NAL before flushing.
+            if let Some((prev_off, prev_len)) = self.last_sc {
+                let prev = &self.buf[prev_off + prev_len..];
+                if let Some(&header) = prev.first() {
+                    match header & 0x1F {
+                        NAL_SPS if self.sps.as_deref() != Some(prev) => {
+                            self.sps = Some(prev.to_vec());
+                            self.codec_changed = true;
+                        }
+                        NAL_PPS if self.pps.as_deref() != Some(prev) => {
+                            self.pps = Some(prev.to_vec());
+                            self.codec_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let tail = self.buf.split_off(au_start).freeze();
+            info!(bytes = tail.len(), "flushing final AU at source EOF");
+            emitted.push(tail);
+        }
+        emitted
+    }
+
+    /// Returns the current SPS/PPS once both are known, at most once per
+    /// change (a mid-stream SPS/PPS change, e.g. a resolution switch, is
+    /// reported again). `None` until then.
+    pub fn take_codec_change(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.codec_changed
+            && let (Some(sps), Some(pps)) = (&self.sps, &self.pps)
+        {
+            self.codec_changed = false;
+            return Some((sps.clone(), pps.clone()));
+        }
+        None
+    }
 }
 
 /// Strips emulation-prevention bytes (`00 00 03` → `00 00`).
@@ -201,6 +368,29 @@ pub(crate) fn au_contains_idr(au: &[u8]) -> bool {
     find_nals(au)
         .iter()
         .any(|(_, nal)| au.get(nal.start).is_some_and(|h| h & 0x1F == NAL_SLICE_IDR))
+}
+
+/// Returns the `profile_idc` of an SPS NAL (starting at the NAL header byte).
+pub fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
+    if sps.first()? & 0x1F != NAL_SPS {
+        return None;
+    }
+    sps.get(1).copied()
+}
+
+/// Logs a warning if the SPS describes a stream browsers can't decode via
+/// MSE (anything but 8-bit 4:2:0: Baseline/Main/Extended/High). A common
+/// cause is x11grab RGB input encoded by x264 as High 4:4:4 (profile 244) —
+/// the fix is `-pix_fmt yuv420p` on the ffmpeg command line.
+pub fn warn_if_browser_incompatible(sps: &[u8]) {
+    match sps_profile_idc(sps) {
+        Some(66 | 77 | 88 | 100) => {}
+        other => tracing::warn!(
+            profile_idc = ?other,
+            "SPS profile is not 8-bit 4:2:0 — browsers will not decode this \
+             stream (ffprobe will). Re-encode with -pix_fmt yuv420p"
+        ),
+    }
 }
 
 /// Parses picture dimensions from an SPS NAL (starting at the NAL header
@@ -342,6 +532,7 @@ impl AnnexBSource {
             sps: self.sps.clone(),
             pps: self.pps.clone(),
             fps: self.fps,
+            audio: None,
         }
     }
 
@@ -360,6 +551,7 @@ impl FrameSource for AnnexBSource {
         Frame {
             seq,
             timestamp_ms: now_ms(),
+            stream: indra_core::stream::Stream::Video,
             // Slice of the file buffer: zero-copy per frame.
             payload: self.data.slice(range),
         }
@@ -403,7 +595,14 @@ mod tests {
         let rbsp: Vec<u8> = (0..bitstr.len() / 8)
             .map(|i| u8::from_str_radix(&bitstr[i * 8..i * 8 + 8], 2).unwrap())
             .collect();
-        nal(if idr { NAL_SLICE_IDR } else { NAL_SLICE_NON_IDR }, &rbsp)
+        nal(
+            if idr {
+                NAL_SLICE_IDR
+            } else {
+                NAL_SLICE_NON_IDR
+            },
+            &rbsp,
+        )
     }
 
     #[test]
@@ -421,6 +620,98 @@ mod tests {
             vec![0x00, 0x00, 0x00, 0x01]
         );
         assert_eq!(ebsp_to_rbsp(&[0x41, 0x9a]), vec![0x41, 0x9a]);
+    }
+
+    #[test]
+    fn splitter_emits_au_only_after_next_boundary() {
+        let mut splitter = AuSplitter::new();
+        let sps = nal(NAL_SPS, &[0xAA]);
+        let pps = nal(NAL_PPS, &[0xBB]);
+        let frame1 = slice(0, false);
+        let frame2 = slice(0, false);
+
+        // First frame in: nothing emitted yet (no following boundary seen).
+        assert!(splitter.feed(&sps).is_empty());
+        assert!(splitter.feed(&pps).is_empty());
+        assert!(splitter.feed(&frame1).is_empty());
+        // The next frame's first slice is the boundary: frame 1 completes.
+        let emitted = splitter.feed(&frame2);
+        assert_eq!(emitted.len(), 1);
+        let mut expected = sps.clone();
+        expected.extend(&pps);
+        expected.extend(&frame1);
+        assert_eq!(&emitted[0][..], &expected[..]);
+        // SPS/PPS were captured along the way.
+        let (sps, pps) = splitter.take_codec_change().unwrap();
+        assert_eq!(sps[0], NAL_SPS);
+        assert_eq!(pps[0], NAL_PPS);
+        // No further changes reported.
+        assert!(splitter.take_codec_change().is_none());
+    }
+
+    #[test]
+    fn splitter_handles_chunk_split_start_codes() {
+        let mut stream = Vec::new();
+        stream.extend(nal(NAL_AUD, &[0x10]));
+        stream.extend(slice(0, false));
+        stream.extend(nal(NAL_AUD, &[0x10]));
+        stream.extend(slice(0, true));
+
+        // Feed one byte at a time: maximal split torture.
+        let mut splitter = AuSplitter::new();
+        let mut emitted = Vec::new();
+        for byte in &stream {
+            emitted.extend(splitter.feed(&[*byte]));
+        }
+        emitted.extend(splitter.finish());
+        assert_eq!(emitted.len(), 2);
+        // The two AUs together cover the whole stream.
+        assert_eq!([emitted[0].as_ref(), emitted[1].as_ref()].concat(), stream);
+    }
+
+    #[test]
+    fn splitter_keeps_multi_slice_idr_as_one_au() {
+        let mut stream = Vec::new();
+        stream.extend(slice(0, true));
+        stream.extend(slice(100, true));
+        stream.extend(slice(200, true));
+        stream.extend(slice(0, false)); // boundary: next frame
+
+        let mut splitter = AuSplitter::new();
+        let emitted = splitter.feed(&stream);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].len(), stream.len() - slice(0, false).len());
+    }
+
+    #[test]
+    fn splitter_flushes_final_au_on_eof() {
+        let mut stream = Vec::new();
+        stream.extend(nal(NAL_SPS, &[0xAA]));
+        stream.extend(nal(NAL_PPS, &[0xBB]));
+        stream.extend(slice(0, false));
+
+        let mut splitter = AuSplitter::new();
+        assert!(splitter.feed(&stream).is_empty());
+        let emitted = splitter.finish();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(&emitted[0][..], &stream[..]);
+        // Trailing SPS/PPS were captured at finish time too.
+        assert!(splitter.take_codec_change().is_some());
+    }
+
+    #[test]
+    fn splitter_skips_garbage_prefix() {
+        let mut stream = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        stream.extend(slice(0, false));
+        stream.extend(slice(0, false));
+
+        let mut splitter = AuSplitter::new();
+        let emitted = splitter.feed(&stream);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            &emitted[0][..],
+            &stream[4..stream.len() - slice(0, false).len()]
+        );
     }
 
     #[test]
@@ -442,7 +733,10 @@ mod tests {
         let parsed = parse_annexb(&stream);
         assert_eq!(parsed.aus.len(), 2);
         // First AU: SPS + PPS + AUD + two slices.
-        assert_eq!(parsed.aus[0], 0..stream.len() - nal(NAL_AUD, &[0x10]).len() - slice(0, true).len());
+        assert_eq!(
+            parsed.aus[0],
+            0..stream.len() - nal(NAL_AUD, &[0x10]).len() - slice(0, true).len()
+        );
         assert_eq!(parsed.sps[0], NAL_SPS);
         assert_eq!(parsed.pps[0], NAL_PPS);
     }
@@ -498,7 +792,10 @@ mod tests {
         assert_eq!(parsed.aus.len(), 2);
         // AU 1 is only the first slice; the SPS prefixes AU 2.
         assert_eq!(parsed.aus[0].end, parsed.aus[1].start);
-        assert_eq!(parsed.aus[1].end - parsed.aus[1].start, sps.len() + slice(0, false).len());
+        assert_eq!(
+            parsed.aus[1].end - parsed.aus[1].start,
+            sps.len() + slice(0, false).len()
+        );
     }
 
     #[test]

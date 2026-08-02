@@ -47,6 +47,7 @@ impl FrameSource for SyntheticSource {
         Frame {
             seq,
             timestamp_ms: now_ms(),
+            stream: indra_core::stream::Stream::Video,
             payload: synthetic_payload(seq, self.payload_len),
         }
     }

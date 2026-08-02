@@ -122,7 +122,10 @@ impl TreeNode {
 
     /// Connects to the pinned parent, or to the host ticket's address.
     async fn connect_initial(&mut self) {
-        let target = self.pinned.clone().unwrap_or_else(|| self.initial_addr.clone());
+        let target = self
+            .pinned
+            .clone()
+            .unwrap_or_else(|| self.initial_addr.clone());
         match self.endpoint.connect(target.clone(), STREAM_ALPN).await {
             Ok(conn) => {
                 self.parent = Some(target.id);
@@ -158,7 +161,9 @@ impl TreeNode {
     /// hint and heal immediately (unless pinned — then we simply reconnect
     /// on the next tick).
     async fn on_upstream_ended(&mut self) {
-        let Some(lost) = self.parent.take() else { return };
+        let Some(lost) = self.parent.take() else {
+            return;
+        };
         info!(%lost, "parent lost");
         let grandparent = self.table.get(&lost).and_then(|c| c.parent);
         self.broadcast(&ControlMessage::ParentDown {
@@ -170,7 +175,8 @@ impl TreeNode {
         if self.pinned.is_none() {
             // Healing: skip candidates at or below our last known depth.
             let max_depth = self.depth.unwrap_or(ORPHAN_DEPTH);
-            self.try_select_and_connect(max_depth, grandparent, false).await;
+            self.try_select_and_connect(max_depth, grandparent, false)
+                .await;
         }
     }
 

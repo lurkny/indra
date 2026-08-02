@@ -30,9 +30,7 @@ pub struct Candidate {
     /// When the last `Announce` from this endpoint was received.
     pub last_seen: Instant,
 }
-impl Candidate {
-
-}
+impl Candidate {}
 
 /// In-memory table of parent candidates, keyed by endpoint id.
 #[derive(Debug, Default)]
@@ -180,7 +178,10 @@ mod tests {
     #[test]
     fn lowest_depth_wins() {
         let now = Instant::now();
-        let table = table_with(now, &[(1, 4, 2, Some(9)), (2, 4, 0, None), (3, 4, 1, Some(2))]);
+        let table = table_with(
+            now,
+            &[(1, 4, 2, Some(9)), (2, 4, 0, None), (3, 4, 1, Some(2))],
+        );
         let selected = table.select_parent(&id(SELF), ORPHAN_DEPTH, &HashSet::new(), None);
         assert_eq!(selected, Some(id(2)));
     }
@@ -188,7 +189,10 @@ mod tests {
     #[test]
     fn ties_break_on_available_capacity_then_id() {
         let now = Instant::now();
-        let table = table_with(now, &[(1, 2, 1, Some(9)), (2, 5, 1, Some(9)), (3, 5, 1, Some(9))]);
+        let table = table_with(
+            now,
+            &[(1, 2, 1, Some(9)), (2, 5, 1, Some(9)), (3, 5, 1, Some(9))],
+        );
         // 2 and 3 tie on depth and capacity; lower id wins.
         let selected = table.select_parent(&id(SELF), ORPHAN_DEPTH, &HashSet::new(), None);
         assert_eq!(selected, Some(id(2)));
@@ -200,11 +204,11 @@ mod tests {
         let table = table_with(
             now,
             &[
-                (SELF, 4, 0, None),      // self
-                (1, 0, 0, None),         // no available capacity
+                (SELF, 4, 0, None),         // self
+                (1, 0, 0, None),            // no available capacity
                 (2, 4, ORPHAN_DEPTH, None), // orphan
-                (3, 4, 0, None),         // excluded (e.g. our child)
-                (4, 4, 1, Some(9)),      // only eligible candidate
+                (3, 4, 0, None),            // excluded (e.g. our child)
+                (4, 4, 1, Some(9)),         // only eligible candidate
             ],
         );
         let exclude = HashSet::from([id(3)]);
@@ -220,7 +224,10 @@ mod tests {
         let selected = table.select_parent(&id(SELF), 3, &HashSet::new(), None);
         assert_eq!(selected, Some(id(2)));
         // With a limit of 1 nothing qualifies.
-        assert_eq!(table.select_parent(&id(SELF), 1, &HashSet::new(), None), None);
+        assert_eq!(
+            table.select_parent(&id(SELF), 1, &HashSet::new(), None),
+            None
+        );
     }
 
     #[test]
