@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>indra live</title>
+<style>
+  body { background: #111; color: #eee; font-family: system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; }
+  video { width: 960px; max-width: 95vw; margin-top: 2em; background: #000; }
+  #status { color: #888; font-size: 0.9em; }
+</style>
+</head>
+<body>
+<h1>indra live</h1>
+<video id="v" controls autoplay muted playsinline></video>
+<p id="status"></p>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<script>
+const video = document.getElementById('v');
+const status = document.getElementById('status');
+const src = '/stream.m3u8';
+if (window.Hls && Hls.isSupported()) {
+  const hls = new Hls({ liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5 });
+  hls.loadSource(src);
+  hls.attachMedia(video);
+  hls.on(Hls.Events.ERROR, (_event, data) => {
+    status.textContent = 'hls.js: ' + data.details;
+  });
+} else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+  // Safari native HLS.
+  video.src = src;
+} else {
+  status.textContent = 'HLS is not supported in this browser.';
+}
+</script>
+</body>
+</html>

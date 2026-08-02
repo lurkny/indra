@@ -1,0 +1,22 @@
+[package]
+name = "indra"
+description = "p2p live-video distribution built on iroh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+indra-core.workspace = true
+iroh.workspace = true
+iroh-gossip.workspace = true
+iroh-ping.workspace = true
+iroh-tickets.workspace = true
+iroh-mdns-address-lookup.workspace = true
+n0-future.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+open = "5"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
