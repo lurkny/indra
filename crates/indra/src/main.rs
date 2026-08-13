@@ -573,6 +573,7 @@ async fn host_announce_loop(
     announce_empty: bool,
 ) {
     let mut tick = tokio::time::interval(tree::ANNOUNCE_INTERVAL);
+    let mut heartbeat_nonce = tree::HeartbeatNonce::new(&self_id);
     loop {
         tick.tick().await;
         tree::broadcast_control(
@@ -582,6 +583,7 @@ async fn host_announce_loop(
                 capacity: distributor.available(),
                 depth: 0,
                 parent: None,
+                heartbeat_nonce: heartbeat_nonce.take(),
             },
         )
         .await;
