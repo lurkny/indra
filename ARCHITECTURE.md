@@ -1,0 +1,175 @@
+# Indra architecture
+
+Indra distributes one live stream through a dynamically maintained tree. All
+nodes participate in a many-to-many gossip control plane, while media moves
+only along parent-to-child QUIC connections. A watcher is both a client of its
+parent and a server for its children.
+
+## Runtime topology and node communication
+
+```mermaid
+flowchart LR
+    input["Media input<br/>synthetic / H.264 / MPEG-TS"]
+    browser["Local browser<br/>hls.js or native HLS"]
+
+    subgraph control["Control plane — iroh-gossip topic"]
+        topic(("indra.control.v1"))
+    end
+
+    subgraph host["Host node — indra host"]
+        host_ingest["Ingest<br/>source + annexb + ts"]
+        host_dist["Distributor<br/>frame fan-out"]
+        host_router["Iroh router<br/>gossip + stream + ping"]
+        host_ingest -->|"Frame"| host_dist
+        host_dist --> host_router
+    end
+
+    subgraph watcher_a["Watcher A — indra watch"]
+        a_router["Iroh router<br/>gossip + stream + ping"]
+        a_tree["TreeNode<br/>candidate selection + healing"]
+        a_up["run_upstream<br/>decode + verify + stats"]
+        a_dist["Distributor<br/>forwarding fan-out"]
+        a_hls["LiveState + segmenter<br/>Annex B → fMP4/HLS"]
+        a_http["Axum HTTP server<br/>player + playlist + segments"]
+        a_router --> a_up
+        a_up -->|"encoded frames"| a_dist
+        a_dist -->|"broadcast tap"| a_hls
+        a_hls --> a_http
+        a_tree -->|"select / reconnect parent"| a_router
+    end
+
+    subgraph watcher_b["Watcher B — forwarding peer"]
+        b_router["Iroh router"]
+        b_tree["TreeNode"]
+        b_up["run_upstream"]
+        b_dist["Distributor"]
+        b_router --> b_up --> b_dist
+        b_tree -->|"select / reconnect parent"| b_router
+    end
+
+    subgraph watcher_c["Watcher C — leaf peer"]
+        c_router["Iroh router"]
+        c_up["run_upstream"]
+        c_playback["Local HLS playback"]
+        c_router --> c_up --> c_playback
+    end
+
+    input --> host_ingest
+
+    host_router <-->|"QUIC connection<br/>child → parent: Subscribe<br/>parent → child: Frame stream"| a_router
+    a_dist --> a_router
+    a_router <-->|"QUIC connection<br/>Subscribe / Frames"| b_router
+    b_dist --> b_router
+    b_router <-->|"QUIC connection<br/>Subscribe / Frames"| c_router
+
+    host_router <-->|"Announce + StreamMeta"| topic
+    a_router <-->|"Announce + ParentDown"| topic
+    b_router <-->|"Announce + ParentDown"| topic
+    c_router <-->|"Announce + ParentDown"| topic
+
+    a_http -->|"HTTP on 127.0.0.1<br/>M3U8 + init.mp4 + M4S"| browser
+
+    ticket["Endpoint ticket<br/>root identity + addresses"] -.->|"bootstraps gossip and initial parent"| a_router
+    discovery["Address discovery<br/>ticket memory lookup + mDNS + optional relay"] -.->|"dial path"| host_router
+    discovery -.->|"dial path"| a_router
+    discovery -.->|"dial path"| b_router
+```
+
+The three watcher boxes illustrate roles, not a fixed three-node limit. Any
+watcher with free capacity can become a parent, so the `Watcher B` pattern can
+repeat to form a larger tree.
+
+## Source modules and their interfaces
+
+```mermaid
+flowchart TB
+    subgraph core["indra-core crate — shared protocol and topology rules"]
+        core_control["control.rs<br/>topic derivation<br/>ControlMessage encode/decode"]
+        core_stream["stream.rs<br/>STREAM_ALPN, Subscribe,<br/>Frame and StreamHeader wire formats"]
+        core_tree["tree.rs<br/>CandidateTable<br/>deterministic parent selection"]
+    end
+
+    subgraph binary["indra crate — executable runtime"]
+        main["main.rs<br/>CLI and host/watch orchestration<br/>Iroh endpoint + router"]
+        source["source.rs<br/>FrameSource + synthetic source"]
+        annexb["annexb.rs<br/>H.264 parsing, AU splitting,<br/>SPS/PPS and file source"]
+        ts["ts.rs<br/>MPEG-TS/PES demux<br/>ADTS/AAC splitting"]
+        data["data_plane.rs<br/>Distributor + run_upstream<br/>QUIC subscribe/frame flow"]
+        runtime_tree["tree.rs<br/>TreeNode announcements,<br/>selection and re-parenting"]
+        web["web.rs<br/>segmenter, LiveState,<br/>local HLS HTTP server"]
+        fmp4["fmp4.rs<br/>Annex B → AVCC<br/>init and media segments"]
+        player["player.html<br/>hls.js/native HLS client"]
+    end
+
+    main -->|"chooses / drives"| source
+    main -->|"raw H.264 ingest"| annexb
+    main -->|"MPEG-TS ingest"| ts
+    ts -->|"video PES"| annexb
+    source -->|"Frame"| data
+    annexb -->|"Frame + StreamHeader"| data
+    ts -->|"AAC Frame + AudioConfig"| data
+
+    main -->|"constructs"| data
+    main -->|"constructs"| runtime_tree
+    main -->|"starts"| web
+    runtime_tree -->|"starts upstream / reads capacity"| data
+    web -->|"subscribes to Distributor"| data
+    web -->|"remuxes with"| fmp4
+    web -->|"serves"| player
+
+    main --> core_control
+    main --> core_stream
+    runtime_tree --> core_control
+    runtime_tree --> core_tree
+    runtime_tree --> core_stream
+    data --> core_stream
+    source --> core_stream
+    annexb --> core_stream
+    ts --> core_stream
+    web --> core_stream
+
+    iroh["Iroh stack<br/>QUIC endpoints, gossip, tickets,<br/>mDNS, relay and ping"]
+    axum["Axum<br/>loopback HTTP"]
+    main --> iroh
+    data --> iroh
+    runtime_tree --> iroh
+    web --> axum
+```
+
+## Communication sequence
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant G as Gossip topic
+    participant W as Watcher
+    participant C as Child watcher
+    participant B as Local browser
+
+    H->>G: Announce(depth=0, capacity, heartbeat nonce)
+    H->>G: StreamMeta(root, epoch, codec header)
+    W->>G: Join using host endpoint ticket
+    G-->>W: Announce + StreamMeta
+    W->>H: Open QUIC connection and send Subscribe(root, epoch)
+    H-->>W: Open uni stream and send encoded Frames
+    W->>W: Verify, collect stats, publish to Distributor
+    W->>G: Announce(parent=Host, depth=1, available capacity)
+    C->>W: Subscribe over QUIC
+    W-->>C: Forward the same encoded Frames
+    W->>W: Remux Distributor tap into fMP4 HLS segments
+    B->>W: GET player, playlist, init, and media segments
+
+    H--xW: Parent connection ends or idles
+    W->>G: ParentDown(Host)
+    W->>W: Select lowest-depth eligible candidate
+    W->>C: Continues serving after new upstream supplies frames
+```
+
+### Protocol summary
+
+| Path | Transport | Direction | Payload |
+| --- | --- | --- | --- |
+| Control plane | `iroh-gossip` | Every node ↔ topic | `Announce` with heartbeat nonce, `StreamMeta`, `ParentDown` |
+| Subscription | QUIC uni stream, ALPN `/indra/stream/0` | Child → parent | 40-byte `Subscribe { root, epoch }` |
+| Media data | QUIC uni stream, same connection | Parent → child | Repeated 24-byte frame headers + H.264/AAC payloads |
+| Local playback | HTTP on `127.0.0.1` | Browser ↔ watcher | Player HTML, M3U8, fMP4 init segment, M4S segments |

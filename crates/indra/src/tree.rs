@@ -10,7 +10,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -31,6 +31,39 @@ use crate::data_plane::{Distributor, PayloadCheck, run_upstream};
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Drop a candidate if it does not re-announce within this window.
 const CANDIDATE_TTL: Duration = Duration::from_secs(15);
+
+/// Produces a different nonce for each control-plane heartbeat.
+///
+/// The boot-specific seed prevents a persistent endpoint from replaying the
+/// same nonce sequence after a restart while peers may still have old gossip
+/// message hashes cached.
+#[derive(Debug)]
+pub(crate) struct HeartbeatNonce {
+    next: u64,
+}
+
+impl HeartbeatNonce {
+    pub(crate) fn new(endpoint_id: &EndpointId) -> Self {
+        let startup_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        let mut endpoint_prefix = [0; 8];
+        endpoint_prefix.copy_from_slice(&endpoint_id.as_bytes()[..8]);
+        let endpoint_seed = u64::from_le_bytes(endpoint_prefix);
+        let process_seed = u64::from(std::process::id()).rotate_left(32);
+        Self::from_seed(startup_time ^ endpoint_seed ^ process_seed)
+    }
+
+    fn from_seed(seed: u64) -> Self {
+        Self { next: seed }
+    }
+
+    pub(crate) fn take(&mut self) -> u64 {
+        let nonce = self.next;
+        self.next = self.next.wrapping_add(1);
+        nonce
+    }
+}
 
 /// Broadcast a control message on the gossip topic. Log failures.
 pub async fn broadcast_control(sender: &GossipSender, message: &ControlMessage) {
@@ -64,6 +97,7 @@ pub struct TreeNode {
     /// Payload-verification mode shared with every upstream task. The gossip
     /// pump sets it from `StreamMeta`.
     check: Arc<Mutex<PayloadCheck>>,
+    heartbeat_nonce: HeartbeatNonce,
 }
 
 impl TreeNode {
@@ -77,6 +111,7 @@ impl TreeNode {
         check: Arc<Mutex<PayloadCheck>>,
     ) -> Self {
         let self_id = endpoint.id();
+        let heartbeat_nonce = HeartbeatNonce::new(&self_id);
         Self {
             endpoint,
             sender,
@@ -90,6 +125,7 @@ impl TreeNode {
             depth: None,
             upstream: None,
             check,
+            heartbeat_nonce,
         }
     }
 
@@ -260,6 +296,7 @@ impl TreeNode {
                 capacity,
                 depth,
                 parent,
+                heartbeat_nonce: _,
             } => {
                 if endpoint_id == self.self_id {
                     return;
@@ -295,21 +332,35 @@ impl TreeNode {
 
     /// Broadcast our current state. Parentless nodes announce
     /// [`ORPHAN_DEPTH`] so nobody selects them.
-    async fn announce_now(&self) {
+    async fn announce_now(&mut self) {
         let depth = match self.parent {
             Some(_) => self.depth.unwrap_or(ORPHAN_DEPTH),
             None => ORPHAN_DEPTH,
         };
+        let heartbeat_nonce = self.heartbeat_nonce.take();
         self.broadcast(&ControlMessage::Announce {
             endpoint_id: self.self_id,
             capacity: self.distributor.available(),
             depth,
             parent: self.parent,
+            heartbeat_nonce,
         })
         .await;
     }
 
     async fn broadcast(&self, message: &ControlMessage) {
         broadcast_control(&self.sender, message).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_nonce_changes_on_each_take() {
+        let mut nonces = HeartbeatNonce::from_seed(41);
+
+        assert_ne!(nonces.take(), nonces.take());
     }
 }
