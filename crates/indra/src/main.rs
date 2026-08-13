@@ -561,9 +561,9 @@ async fn ts_ingest(
     }
 }
 
-/// Broadcasts the host's Announce (depth 0) on each tick, plus StreamMeta
+/// Broadcasts the host's Announce (depth 0) on each tick, plus `StreamMeta`
 /// once the codec header is known. If `announce_empty` is set (synthetic
-/// source), an empty header goes out from the start. If not, StreamMeta
+/// source), an empty header goes out from the start. If not, `StreamMeta`
 /// waits until the header slot is filled (live ingest).
 async fn host_announce_loop(
     sender: GossipSender,

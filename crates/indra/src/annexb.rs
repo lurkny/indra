@@ -381,7 +381,7 @@ impl<'a> BitReader<'a> {
         let byte = *self.bytes.get(self.bit_pos / 8)?;
         let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
         self.bit_pos += 1;
-        Some(bit as u32)
+        Some(u32::from(bit))
     }
 
     fn read_bits(&mut self, n: usize) -> Option<u32> {
@@ -462,7 +462,7 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
         if r.read_bit()? == 1 {
             // seq_scaling_matrix_present_flag: skip the scaling lists.
-            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            let count = if chroma_format_idc == 3 { 12 } else { 8 };
             for i in 0..count {
                 if r.read_bit()? == 1 {
                     let size = if i < 6 { 16 } else { 64 };

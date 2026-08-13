@@ -45,7 +45,7 @@ use crate::source::verify_synthetic_payload;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadCheck {
     /// Codec config not seen yet: skip verification so real video is not
-    /// flagged as corrupt before the first StreamMeta arrives.
+    /// flagged as corrupt before the first `StreamMeta` arrives.
     Unknown,
     Synthetic,
     /// Real video.

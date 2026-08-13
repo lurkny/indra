@@ -58,6 +58,7 @@ impl Stream {
         }
     }
 
+    #[must_use]
     pub fn as_u8(self) -> u8 {
         self as u8
     }
@@ -180,6 +181,7 @@ pub struct Subscribe {
 }
 
 impl Subscribe {
+    #[must_use]
     pub fn encode(&self) -> [u8; SUBSCRIBE_LEN] {
         let mut out = [0u8; SUBSCRIBE_LEN];
         out[..32].copy_from_slice(self.root.as_bytes());
@@ -208,7 +210,7 @@ pub enum Codec {
 /// Audio codec configuration, when the stream carries audio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioConfig {
-    /// AAC AudioSpecificConfig (ISO/IEC 14496-3), from the first ADTS header.
+    /// AAC `AudioSpecificConfig` (ISO/IEC 14496-3), from the first ADTS header.
     pub asc: Vec<u8>,
     pub sample_rate: u32,
     pub channels: u8,
@@ -231,6 +233,7 @@ pub struct StreamHeader {
 }
 
 impl StreamHeader {
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("postcard serialization failed")
     }

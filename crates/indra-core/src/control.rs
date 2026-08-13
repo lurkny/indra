@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 pub const CONTROL_TOPIC_SEED: &str = "indra.control.v0";
 
 /// Derives the control-plane gossip [`TopicId`] as `sha256("indra.control.v0")`.
+#[must_use]
 pub fn control_topic() -> TopicId {
     let digest = Sha256::digest(CONTROL_TOPIC_SEED.as_bytes());
     TopicId::from_bytes(digest.into())

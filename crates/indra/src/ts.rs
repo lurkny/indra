@@ -1,7 +1,7 @@
 //! MPEG-TS ingest: demuxes 188-byte packets, finds the H.264 video and
 //! AAC audio PIDs in PAT/PMT, and reassembles PES payloads with their
 //! PTS (90 kHz). [`AdtsSplitter`] splits ADTS into raw AAC frames and
-//! derives the AudioSpecificConfig.
+//! derives the `AudioSpecificConfig`.
 //!
 //! Video PES payloads feed the Annex B [`AuSplitter`]. ffmpeg emits
 //! AAC-in-TS with ADTS headers; strip them here because fMP4 wants raw
@@ -28,9 +28,9 @@ pub fn looks_like_ts(buf: &[u8]) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PesStream {
-    /// H.264 video (stream_type 0x1B).
+    /// H.264 video (`stream_type` 0x1B).
     Video,
-    /// AAC audio (stream_type 0x0F, ADTS).
+    /// AAC audio (`stream_type` 0x0F, ADTS).
     Audio,
 }
 
@@ -291,25 +291,25 @@ fn parse_pts(b: &[u8]) -> u64 {
         | u64::from(b[4] >> 1)
 }
 
-/// Reads the 12-bit section_length field of a PSI section (bytes 1..3).
+/// Reads the 12-bit `section_length` field of a PSI section (bytes 1..3).
 fn section_length(section: &[u8]) -> Option<usize> {
     let b = section.get(1..3)?;
     Some((usize::from(b[0] & 0x0F) << 8) | usize::from(b[1]))
 }
 
-/// Sampling rates by ADTS sampling_frequency_index.
+/// Sampling rates by ADTS `sampling_frequency_index`.
 const SAMPLE_RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
     7_350,
 ];
 
 /// Splits an ADTS-framed AAC elementary stream into raw AAC frames (ADTS
-/// headers stripped) and derives the AudioSpecificConfig from the first
+/// headers stripped) and derives the `AudioSpecificConfig` from the first
 /// header.
 #[derive(Debug, Default)]
 pub struct AdtsSplitter {
     buf: BytesMut,
-    /// (profile, sampling_frequency_index, channels) of the last header
+    /// (profile, `sampling_frequency_index`, channels) of the last header
     /// seen; the config is rebuilt only when this changes.
     config_key: Option<(u8, u8, u8)>,
     config: Option<AudioConfig>,
@@ -406,7 +406,7 @@ mod tests {
         assert!(payload.len() <= 184);
         let mut v = vec![
             TS_SYNC,
-            ((pusi as u8) << 6) | (pid >> 8) as u8,
+            (u8::from(pusi) << 6) | (pid >> 8) as u8,
             pid as u8,
             0,
         ];

@@ -70,9 +70,9 @@ struct LiveInner {
     last_ts: [Option<u64>; 2],
     /// Last seq per stream (wire format v2: seq is per stream).
     last_seq: [Option<u64>; 2],
-    /// (dts_ticks, AVCC payload) of AUs for the not-yet-cut segment.
+    /// (`dts_ticks`, AVCC payload) of AUs for the not-yet-cut segment.
     pending_video: Vec<(u64, Bytes)>,
-    /// (dts_ticks, raw AAC frame) buffered for upcoming segments.
+    /// (`dts_ticks`, raw AAC frame) buffered for upcoming segments.
     pending_audio: Vec<(u64, Bytes)>,
     next_segment: u32,
     /// (segment number, bytes, duration in seconds) per windowed segment.
@@ -590,7 +590,7 @@ mod tests {
 
     // --- timeline determinism (the bufferNudgeOnStall fix) -------------------
 
-    /// Walks a segment's moof and returns (track_id, tfdt, duration sum)
+    /// Walks a segment's moof and returns (`track_id`, tfdt, duration sum)
     /// per traf.
     fn traf_timings(seg: &[u8]) -> Vec<(u32, u64, u64)> {
         fn boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
