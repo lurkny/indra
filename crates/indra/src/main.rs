@@ -3,9 +3,9 @@
 //! - `indra host` runs a stream host: persistent identity, gossip control
 //!   plane, a media source (synthetic, or H.264 Annex B via `--source`), and
 //!   a join ticket.
-//! - `indra watch` subscribes to a host (or another watcher via
-//!   `--parent-ticket`), consumes its frame stream, re-serves it to its own
-//!   children, and remuxes it for browser playback over local HTTP.
+//! - `indra watch` subscribes to a host, or to another watcher via
+//!   `--parent-ticket`. It re-serves the frame stream to its own children
+//!   and remuxes it for browser playback over local HTTP.
 
 mod annexb;
 mod data_plane;
@@ -48,7 +48,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use web::LiveState;
 
-/// How often the synthetic source emits a frame.
+/// Synthetic source frame interval.
 const SOURCE_INTERVAL: Duration = Duration::from_millis(100);
 /// Synthetic frame payload size (2 KiB → ~20 KiB/s per stream).
 const SOURCE_PAYLOAD_LEN: usize = 2048;
@@ -73,7 +73,7 @@ enum Command {
         /// H.264 Annex B source: a `.h264` file (looped), or `-` to ingest
         /// a live Annex B stream from stdin, e.g.
         ///   ffmpeg -f x11grab -framerate 30 -i :0.0 -c:v libx264 -tune zerolatency -bf 0 -g 30 -f h264 - | indra host --source -
-        /// Without this flag, a synthetic test pattern is streamed.
+        /// Without this flag, the host streams a synthetic test pattern.
         #[arg(long, verbatim_doc_comment)]
         source: Option<PathBuf>,
         /// Nominal frame rate for `--source` pacing and segment duration.
@@ -82,15 +82,16 @@ enum Command {
     },
     /// Watch a stream, given a host ticket.
     Watch {
-        /// Ticket printed by `indra host`. Bootstraps gossip and, unless
-        /// `--parent-ticket` is given, is also the initial data-plane parent.
+        /// Ticket printed by `indra host`. Bootstraps gossip. If
+        /// `--parent-ticket` is not given, this is also the initial
+        /// data-plane parent.
         #[arg(long)]
         ticket: String,
         /// Relay usage. `disabled` is useful for LAN-only development.
         #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
         relay_mode: RelayModeArg,
         /// Ticket of another watcher to subscribe to instead of the host.
-        /// Pins the parent, disabling automatic selection and healing.
+        /// Pins the parent and turns off automatic selection and healing.
         #[arg(long)]
         parent_ticket: Option<String>,
         /// Maximum number of children to serve; announced to potential
@@ -98,7 +99,7 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         capacity: u32,
         /// HTTP port for the local playback server (127.0.0.1 only). If
-        /// taken, an ephemeral port is chosen and reported.
+        /// taken, an ephemeral port is used and printed.
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
         /// Do not open the player page in a browser on startup.
@@ -194,8 +195,8 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
         .accept(iroh_ping::ALPN, iroh_ping::Ping::new())
         .spawn();
 
-    // Wait until we are connected to a home relay so the ticket below
-    // contains usable addressing information.
+    // Wait for a home-relay connection so the ticket below has usable
+    // addressing information.
     endpoint.online().await;
     let ticket = EndpointTicket::new(endpoint.addr());
     println!("host ticket: {ticket}");
@@ -205,10 +206,10 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
     let logger = tokio::spawn(log_gossip_events(receiver));
 
-    // Pick the media source. The codec header travels via a shared slot:
+    // Pick the media source. The codec header travels in a shared slot:
     // prefilled for the file source, filled later for live stdin ingest
     // (SPS/PPS arrive with the first bytes), `None` forever for synthetic
-    // (which broadcasts an empty header instead).
+    // (which broadcasts an empty header).
     let header_slot = Arc::new(Mutex::new(None));
     let (driver, announce_empty) = match source_path {
         Some(path) if path == Path::new("-") => {
@@ -257,12 +258,11 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
     Ok(())
 }
 
-/// Reads a live stream from stdin and publishes frames as they arrive — no
-/// artificial pacing: the producer (live capture, or `ffmpeg -re`) paces in
-/// real time. Auto-detects the container: MPEG-TS (0x47 sync recurring
-/// every 188 bytes) is demuxed into H.264 video + AAC audio; anything else
-/// is treated as raw H.264 Annex B. On EOF publishing stops, but the
-/// process keeps serving its children.
+/// Reads a live stream from stdin and publishes frames as they arrive. No
+/// pacing here: the producer (live capture, or `ffmpeg -re`) paces in real
+/// time. Detects the container: MPEG-TS (0x47 sync every 188 bytes) is
+/// demuxed to H.264 video + AAC audio; anything else is raw H.264 Annex B.
+/// On EOF, publishing stops but the process keeps serving children.
 async fn run_live_source(
     distributor: Arc<Distributor>,
     header_slot: Arc<Mutex<Option<StreamHeader>>>,
@@ -273,7 +273,7 @@ async fn run_live_source(
     let mut stdin = tokio::io::stdin();
     let mut initial = BytesMut::new();
     let mut chunk = [0u8; 64 * 1024];
-    // Read ahead until the format can be detected (or EOF).
+    // Read ahead until the format is known (or EOF).
     while initial.len() < ts::TS_DETECT_LEN * 2 {
         match stdin.read(&mut chunk).await {
             Ok(0) => break,
@@ -294,8 +294,8 @@ async fn run_live_source(
     }
 }
 
-/// Publishes one frame with a per-stream sequence number, logging every
-/// 100th frame per stream.
+/// Publishes one frame with a per-stream sequence number. Logs every 100th
+/// frame.
 fn publish_frame(
     distributor: &Arc<Distributor>,
     seqs: &mut [u64; 2],
@@ -323,8 +323,8 @@ fn publish_frame(
     distributor.publish(&frame);
 }
 
-/// Stores the video codec config in the shared header slot, preserving any
-/// audio config already discovered (TS mode).
+/// Stores the video codec config in the shared header slot. Keeps the
+/// audio config already found (TS mode).
 fn set_video_header(
     header_slot: &Arc<Mutex<Option<StreamHeader>>>,
     sps: Vec<u8>,
@@ -332,9 +332,9 @@ fn set_video_header(
     fps: u32,
     audio: Option<indra_core::stream::AudioConfig>,
 ) {
-    // Note: an SPS/PPS change mid-stream (e.g. resolution switch) updates
-    // the header in place. Proper handling needs an epoch bump so watchers
-    // re-init their decoders — future work.
+    // An SPS/PPS change mid-stream (e.g. resolution switch) updates the
+    // header in place. Correct handling needs an epoch bump so watchers
+    // re-init their decoders. Future work.
     info!("codec config parsed from live stream");
     annexb::warn_if_browser_incompatible(&sps);
     *header_slot.lock().unwrap() = Some(StreamHeader {
@@ -346,7 +346,7 @@ fn set_video_header(
     });
 }
 
-/// Raw Annex B ingest (previous `--source -` behavior, unchanged).
+/// Raw H.264 Annex B ingest from stdin.
 async fn annexb_ingest(
     stdin: &mut tokio::io::Stdin,
     initial: &[u8],
@@ -416,10 +416,10 @@ async fn annexb_ingest(
 
 /// MPEG-TS ingest: demuxes to H.264 video + AAC audio. Video PES payloads
 /// feed the Annex B AU splitter, audio PES payloads the ADTS splitter.
-/// Frame timestamps come from the PES PTS (90 kHz → ms): this is the A/V
-/// sync clock. Video AUs complete when the *next* frame's PES arrives, so
-/// an AU inherits the previous video PES's PTS (exact for one frame per
-/// PES, which is what ffmpeg writes).
+/// Frame timestamps come from the PES PTS (90 kHz → ms); this is the A/V
+/// sync clock. A video AU completes when the *next* frame's PES arrives,
+/// so an AU gets the previous video PES's PTS. This is exact for one frame
+/// per PES, which is what ffmpeg writes.
 async fn ts_ingest(
     stdin: &mut tokio::io::Stdin,
     initial: &[u8],
@@ -561,10 +561,10 @@ async fn ts_ingest(
     }
 }
 
-/// Periodically broadcasts the host's Announce (depth 0) and, once the
-/// codec header is known, StreamMeta. With `announce_empty` (synthetic
-/// source) an empty header is broadcast from the start; otherwise
-/// StreamMeta is skipped until the header slot is filled (live ingest).
+/// Broadcasts the host's Announce (depth 0) on each tick, plus StreamMeta
+/// once the codec header is known. If `announce_empty` is set (synthetic
+/// source), an empty header goes out from the start. If not, StreamMeta
+/// waits until the header slot is filled (live ingest).
 async fn host_announce_loop(
     sender: GossipSender,
     self_id: EndpointId,
@@ -607,7 +607,6 @@ async fn host_announce_loop(
     }
 }
 
-/// Pulls frames from the source and publishes them to all children.
 async fn run_source<S: FrameSource>(source: S, distributor: Arc<Distributor>) {
     let mut source = source;
     let mut interval = tokio::time::interval(source.interval());
@@ -682,8 +681,6 @@ async fn watch(
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![root]).await?.split();
 
-    // Playback: remux state, shared payload-verification mode, segmenter,
-    // and the local HTTP server.
     let live = LiveState::new();
     let check = Arc::new(Mutex::new(PayloadCheck::Unknown));
     let segmenter = tokio::spawn(web::run_segmenter(live.clone(), distributor.clone()));
@@ -721,10 +718,10 @@ async fn watch(
     Ok(())
 }
 
-/// Forwards decoded control messages from the gossip topic to the tree node
-/// and logs membership events, until the topic closes. Side effects for
-/// `StreamMeta`: caches the codec config for the remuxer and flips the
-/// payload-verification mode to match the source type.
+/// Forwards decoded control messages to the tree node and logs membership
+/// events until the topic closes. On `StreamMeta`, caches the codec config
+/// for the remuxer and sets the payload-verification mode for the source
+/// type.
 async fn pump_gossip_events(
     mut receiver: GossipReceiver,
     tx: mpsc::Sender<ControlMessage>,
@@ -772,7 +769,6 @@ fn handle_stream_meta(header: &[u8], live: &Arc<LiveState>, check: &Arc<Mutex<Pa
     }
 }
 
-/// Logs control-plane gossip events until the topic closes.
 async fn log_gossip_events(mut receiver: GossipReceiver) {
     use n0_future::StreamExt as _;
 
@@ -797,7 +793,6 @@ async fn log_gossip_events(mut receiver: GossipReceiver) {
     }
 }
 
-/// Loads the secret key at `path`, or generates and persists a new one.
 fn load_or_generate_key(path: &Path) -> Result<SecretKey> {
     match std::fs::read(path) {
         Ok(bytes) => {

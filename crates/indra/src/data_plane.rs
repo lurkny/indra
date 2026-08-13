@@ -1,22 +1,22 @@
-//! Shared data-plane machinery used by both roles:
+//! Data-plane machinery shared by both roles.
 //!
-//! - [`Distributor`] serves registered children their frame stream. The host
-//!   publishes frames from a [`FrameSource`]; a watcher publishes frames it
-//!   received from its own upstream — the serving logic is identical.
-//! - [`run_upstream`] is the watcher side: subscribe to a parent and consume
-//!   its frame stream, verifying integrity and forwarding 1:1 to children.
+//! - [`Distributor`] serves the frame stream to registered children. The
+//!   source differs (a host publishes from a [`FrameSource`], a watcher
+//!   forwards from its upstream); the serving logic is the same.
+//! - [`run_upstream`] is the watcher side: subscribe to a parent, verify
+//!   its frame stream, forward frames 1:1 to children.
 //!
-//! Wire shape per connection: the child opens one uni stream carrying a
-//! fixed-size [`Subscribe`] header; the parent answers with one uni stream
-//! carrying [`Frame`]s (header + payload, see `indra_core::stream`) until
-//! the connection closes.
+//! Wire shape per connection: the child opens one uni stream with a
+//! fixed-size [`Subscribe`] header. The parent answers with one uni stream
+//! of [`Frame`]s (header + payload, see `indra_core::stream`) until the
+//! connection closes.
 //!
 //! Allocation budget per frame (see also `indra_core::stream`):
 //! - encode (host): 1 allocation (`BytesMut` header+payload, frozen).
-//! - receive: chunks are appended to a reusable `BytesMut` accumulator;
-//!   peeling a complete frame (`split_to` + `freeze`) and decoding it
+//! - receive: chunks go into a reusable `BytesMut` accumulator. Peeling a
+//!   complete frame (`split_to` + `freeze`) and decoding it
 //!   (`Bytes::slice` payload) are allocation-free.
-//! - forward: `Bytes` refcount bumps only; `write_chunk` hands the frozen
+//! - forward: `Bytes` refcount bumps only. `write_chunk` gives the frozen
 //!   buffer to the QUIC stream without copying.
 //!
 //! [`FrameSource`]: crate::source::FrameSource
@@ -39,33 +39,31 @@ use tracing::{info, warn};
 
 use crate::source::verify_synthetic_payload;
 
-/// How the receive path should verify frame payloads. The synthetic pattern
-/// check only makes sense for the synthetic source; for real video,
-/// integrity is the decoder's business.
+/// How the receive path verifies frame payloads. The synthetic pattern
+/// check applies only to the synthetic source; for real video, the decoder
+/// checks integrity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadCheck {
-    /// Codec config not seen yet: skip verification (don't flag real video
-    /// as corrupt before the first StreamMeta arrives).
+    /// Codec config not seen yet: skip verification so real video is not
+    /// flagged as corrupt before the first StreamMeta arrives.
     Unknown,
-    /// Verify against the synthetic source pattern.
     Synthetic,
-    /// No payload verification (real video).
+    /// Real video.
     None,
 }
 
-/// Frames buffered per child; children that lag behind this are dropped.
+/// Frames buffered per child. Drop children that lag behind this.
 const BROADCAST_CAPACITY: usize = 64;
 
-/// How long an upstream may go without delivering a frame before we treat
-/// the parent as lost. Generous relative to the 10 fps source rate.
+/// Idle time before the parent counts as lost. Generous for the 10 fps
+/// source rate.
 const UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Max bytes requested per `read_chunk` call on the upstream stream.
+/// Max bytes per `read_chunk` call on the upstream stream.
 const READ_CHUNK_LEN: usize = 64 * 1024;
 
-/// Fans frames out to registered children without letting slow children stall
-/// the rest. Enforces a hard capacity limit: children arriving when full are
-/// rejected so they can try another parent.
+/// Fans frames out to registered children. Slow children do not stall the
+/// rest. Reject children when full so they can try another parent.
 #[derive(Debug)]
 pub struct Distributor {
     tx: broadcast::Sender<Bytes>,
@@ -83,42 +81,36 @@ impl Distributor {
         }
     }
 
-    /// Number of currently registered children.
     pub fn child_count(&self) -> usize {
         self.children.lock().unwrap().len()
     }
 
-    /// Number of free child slots.
     pub fn available(&self) -> u32 {
         self.max_children.saturating_sub(self.child_count() as u32)
     }
 
-    /// Ids of the currently registered children.
     pub fn child_ids(&self) -> Vec<EndpointId> {
         self.children.lock().unwrap().iter().copied().collect()
     }
 
-    /// Taps the frame stream: returns a receiver that sees every frame this
-    /// node publishes (locally produced or forwarded). Used by the playback
-    /// remuxer.
+    /// Tap the frame stream: the receiver gets every frame this node
+    /// publishes (local or forwarded). Used by the playback remuxer.
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.tx.subscribe()
     }
 
-    /// Encodes and publishes a locally produced frame.
     pub fn publish(&self, frame: &Frame) {
         self.publish_encoded(frame.encode());
     }
 
-    /// Publishes an already length-prefixed encoded frame (the forwarding
-    /// path). Having no children yet is not an error.
+    /// Publish an already length-prefixed encoded frame (the forwarding
+    /// path). No children yet is not an error.
     pub fn publish_encoded(&self, encoded: Bytes) {
         let _ = self.tx.send(encoded);
     }
 
-    /// Serves one child connection: reads its [`Subscribe`] header, registers
-    /// it, and streams frames until the child disconnects, lags, or the
-    /// distributor shuts down.
+    /// Serve one child connection: read its [`Subscribe`] header, register
+    /// it, stream frames until it disconnects, lags, or shutdown.
     pub async fn serve_connection(&self, conn: Connection) -> Result<()> {
         let child = conn.remote_id();
         let mut sub_stream = conn.accept_uni().await.context("accept subscribe stream")?;
@@ -152,9 +144,9 @@ impl Distributor {
     }
 }
 
-/// Writes broadcast frames to one child; a lagging child is dropped rather
-/// than allowed to stall the others. `write_chunk` hands the frozen `Bytes`
-/// to the stream without copying.
+/// Write broadcast frames to one child. Drop a lagging child so it cannot
+/// stall the others. `write_chunk` gives the frozen `Bytes` to the stream
+/// without copying.
 async fn forward_loop(
     send: &mut SendStream,
     rx: &mut broadcast::Receiver<Bytes>,
@@ -172,11 +164,10 @@ async fn forward_loop(
     }
 }
 
-/// Watcher side: subscribes to the parent's stream on an already-connected
-/// [`Connection`], verifies every frame, forwards it 1:1 to our own children,
-/// and logs throughput stats. Returns when the upstream ends cleanly; errors
-/// when the parent stops delivering frames (idle timeout), which the caller
-/// treats as parent loss.
+/// Watcher side: subscribe to the parent's stream on a connected
+/// [`Connection`], verify each frame, forward it 1:1 to our children, and
+/// log throughput stats. Returns when the upstream ends cleanly. An idle
+/// timeout is an error; the caller treats it as parent loss.
 pub async fn run_upstream(
     conn: Connection,
     subscribe: Subscribe,
@@ -192,9 +183,8 @@ pub async fn run_upstream(
 
     let mut recv = conn.accept_uni().await.context("accept data stream")?;
     let mut stats = Stats::new(check);
-    // Chunks are accumulated here; complete frames are peeled off the front.
-    // Reassembly copies each chunk once into the accumulator; everything
-    // after that (peel, decode, forward) is allocation-free.
+    // Reassembly accumulator: each chunk copies in once. Peel, decode, and
+    // forward after that are allocation-free.
     let mut buf = BytesMut::new();
     loop {
         let chunk = match tokio::time::timeout(
@@ -209,8 +199,8 @@ pub async fn run_upstream(
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk);
         while let Some(wire) = try_peel_frame(&mut buf)? {
-            // Decode borrows the wire bytes (zero-copy payload); the clone
-            // for decoding is a refcount bump, the original is forwarded.
+            // Decode borrows the wire bytes (zero-copy payload). The clone
+            // is a refcount bump; the original is forwarded.
             let frame = Frame::decode(wire.clone())?;
             stats.record(&frame);
             distributor.publish_encoded(wire);
@@ -220,9 +210,9 @@ pub async fn run_upstream(
     Ok(())
 }
 
-/// Peels one complete frame off the front of `buf`, returning its wire bytes
-/// (header + payload). Returns `Ok(None)` when `buf` holds only a partial
-/// frame; the partial bytes stay in `buf` for the next chunk.
+/// Peel one complete frame off the front of `buf` as wire bytes (header +
+/// payload). Return `Ok(None)` if `buf` holds only a partial frame; the
+/// partial bytes stay in `buf` for the next chunk.
 fn try_peel_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, indra_core::stream::FrameError> {
     if buf.len() < FRAME_HEADER_LEN {
         return Ok(None);
@@ -255,16 +245,16 @@ impl StreamStats {
                 warn!(stream, expected, got = seq, "duplicate or reordered frame");
             }
         } else {
-            // First frame of a (new) upstream: set the continuity baseline
-            // here instead of treating the seq jump after a re-parent as a gap.
+            // First frame of a (new) upstream: set the baseline here so the
+            // seq jump after a re-parent does not count as a gap.
             info!(stream, first_seq = seq, "frame baseline set");
         }
         self.expected_seq = Some(seq + 1);
     }
 }
 
-/// Receive-side stats: continuity, integrity, and throughput. Sequence
-/// tracking is per elementary stream (video/audio).
+/// Receive-side stats: continuity, integrity, throughput. Sequence tracking
+/// is per elementary stream (video/audio).
 struct Stats {
     video: StreamStats,
     audio: StreamStats,
@@ -302,8 +292,8 @@ impl Stats {
             warn!(seq = frame.seq, "corrupt frame payload");
         }
 
-        // The reporting window is driven by video frames; audio counters
-        // ride along in the same log line.
+        // Video frames drive the reporting window; audio counters ride
+        // along in the same log line.
         if matches!(frame.stream, indra_core::stream::Stream::Video) {
             self.window_frames += 1;
         }

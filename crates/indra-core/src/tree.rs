@@ -1,9 +1,9 @@
 //! Tree construction: candidate tracking and parent selection.
 //!
-//! Watchers learn about potential parents from `Announce` messages on the
+//! Watchers learn about possible parents from `Announce` messages on the
 //! control gossip topic and keep them in a [`CandidateTable`]. Parent
 //! selection ([`CandidateTable::select_parent`]) is a pure function over the
-//! table so it can be unit-tested without any networking.
+//! table, so unit tests need no networking.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,22 +12,19 @@ use std::{
 
 use iroh_base::EndpointId;
 
-/// Depth announced by nodes that currently have no parent. Such nodes are
-/// never selected as parents (any selection limit is below this).
+/// Depth announced by nodes that have no parent. Parent selection never
+/// picks these nodes: every selection limit is below this value.
 pub const ORPHAN_DEPTH: u32 = u32::MAX;
 
-/// A potential parent learned from an `Announce` message.
+/// A possible parent learned from an `Announce` message.
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    /// The announcing endpoint.
     pub id: EndpointId,
-    /// Available child slots (announced capacity minus current children).
+    /// Free child slots: announced capacity minus current children.
     pub available: u32,
     /// Hop distance from the stream root.
     pub depth: u32,
-    /// The candidate's own parent, if it has one.
     pub parent: Option<EndpointId>,
-    /// When the last `Announce` from this endpoint was received.
     pub last_seen: Instant,
 }
 impl Candidate {}
@@ -39,7 +36,7 @@ pub struct CandidateTable {
 }
 
 impl CandidateTable {
-    /// Inserts or refreshes a candidate from an `Announce`.
+    /// Inserts a candidate or refreshes it from a new `Announce`.
     pub fn upsert(
         &mut self,
         id: EndpointId,
@@ -60,12 +57,12 @@ impl CandidateTable {
         );
     }
 
-    /// Removes a candidate, e.g. after a failed dial or a `ParentDown` hint.
+    /// Removes a candidate. Call after a failed dial or a `ParentDown` hint.
     pub fn remove(&mut self, id: &EndpointId) -> bool {
         self.entries.remove(id).is_some()
     }
 
-    /// Drops candidates not seen for `max_age`; returns the expired ids.
+    /// Removes candidates not seen for `max_age`. Returns the expired ids.
     pub fn expire(&mut self, max_age: Duration, now: Instant) -> Vec<EndpointId> {
         let expired: Vec<EndpointId> = self
             .entries
@@ -79,32 +76,31 @@ impl CandidateTable {
         expired
     }
 
-    /// Looks up a candidate.
     pub fn get(&self, id: &EndpointId) -> Option<&Candidate> {
         self.entries.get(id)
     }
 
-    /// Number of candidates currently tracked.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether the table is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Picks the best parent for `self_id`.
     ///
-    /// Eligible candidates: not ourselves, not in `exclude` (our children and
-    /// current/dead parent), have available capacity, depth below
-    /// `max_depth` (pass [`ORPHAN_DEPTH`] for no limit; orphan candidates with
-    /// depth [`ORPHAN_DEPTH`] are never eligible), and do not create a tree
-    /// cycle (their announced ancestor chain must not contain us).
+    /// A candidate is eligible if all of these hold:
+    /// - it is not ourselves and not in `exclude` (our children and
+    ///   current/dead parent),
+    /// - it has free capacity,
+    /// - its depth is below `max_depth` (pass [`ORPHAN_DEPTH`] for no limit;
+    ///   orphan candidates with depth [`ORPHAN_DEPTH`] are never eligible),
+    /// - its announced ancestor chain does not contain us (no tree cycle).
     ///
     /// `preferred` (e.g. our grandparent when healing) wins if eligible.
-    /// Otherwise the lowest-depth candidate wins, breaking ties by higher
-    /// available capacity, then by id for determinism.
+    /// Otherwise the lowest-depth candidate wins. Ties break on higher
+    /// available capacity, then on id, so the result is deterministic.
     pub fn select_parent(
         &self,
         self_id: &EndpointId,
@@ -138,22 +134,23 @@ impl CandidateTable {
             .map(|c| c.id)
     }
 
-    /// Whether making `candidate` our parent would create a cycle, i.e. its
-    /// announced ancestor chain passes through us. Broken chains (cycles in
-    /// the table itself) are also rejected, out of caution.
+    /// Returns true if making `candidate` our parent creates a cycle, i.e.
+    /// its announced ancestor chain passes through us. Also rejects broken
+    /// chains: a chain longer than the table must revisit a node
+    /// (pigeonhole), so it loops. The hop bound avoids allocating a
+    /// visited-set for each candidate.
     fn creates_cycle(&self, candidate: &Candidate, self_id: &EndpointId) -> bool {
-        let mut seen = HashSet::new();
         let mut current = candidate.parent;
-        while let Some(id) = current {
+        for _ in 0..=self.entries.len() {
+            let Some(id) = current else {
+                return false;
+            };
             if &id == self_id {
-                return true;
-            }
-            if !seen.insert(id) {
                 return true;
             }
             current = self.entries.get(&id).and_then(|c| c.parent);
         }
-        false
+        true
     }
 }
 

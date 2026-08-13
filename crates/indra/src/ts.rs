@@ -1,11 +1,11 @@
-//! MPEG-TS ingest: a small 188-byte packet demuxer that discovers the
-//! H.264 video and AAC audio PIDs via PAT/PMT, reassembles PES payloads
-//! with their PTS (90 kHz), plus an ADTS frame splitter that emits raw AAC
-//! frames and derives the AudioSpecificConfig.
+//! MPEG-TS ingest: demuxes 188-byte packets, finds the H.264 video and
+//! AAC audio PIDs in PAT/PMT, and reassembles PES payloads with their
+//! PTS (90 kHz). [`AdtsSplitter`] splits ADTS into raw AAC frames and
+//! derives the AudioSpecificConfig.
 //!
-//! Video PES payloads feed the existing Annex B [`AuSplitter`]; audio PES
-//! payloads feed [`AdtsSplitter`]. ffmpeg emits AAC-in-TS with ADTS
-//! headers, which are stripped here (fMP4 wants raw AAC frames).
+//! Video PES payloads feed the Annex B [`AuSplitter`]. ffmpeg emits
+//! AAC-in-TS with ADTS headers; strip them here because fMP4 wants raw
+//! AAC frames.
 //!
 //! [`AuSplitter`]: crate::annexb::AuSplitter
 
@@ -14,14 +14,11 @@ use tracing::{info, warn};
 
 use indra_core::stream::AudioConfig;
 
-/// Bytes per MPEG-TS packet.
 pub const TS_PACKET_LEN: usize = 188;
-/// TS packet sync byte.
 pub const TS_SYNC: u8 = 0x47;
-/// Bytes needed to detect TS: sync byte recurring every 188 bytes, 3×.
+/// Detection needs the sync byte at offsets 0, 188, 376.
 pub const TS_DETECT_LEN: usize = TS_PACKET_LEN * 2;
 
-/// Returns true if `buf` looks like MPEG-TS (sync byte at 0, 188, 376).
 pub fn looks_like_ts(buf: &[u8]) -> bool {
     buf.len() >= TS_DETECT_LEN * 2
         && buf[0] == TS_SYNC
@@ -29,7 +26,6 @@ pub fn looks_like_ts(buf: &[u8]) -> bool {
         && buf[TS_DETECT_LEN] == TS_SYNC
 }
 
-/// Which elementary stream a reassembled PES belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PesStream {
     /// H.264 video (stream_type 0x1B).
@@ -38,14 +34,11 @@ pub enum PesStream {
     Audio,
 }
 
-/// One reassembled PES payload with its presentation timestamp.
 #[derive(Debug)]
 pub struct PesPayload {
-    /// Which elementary stream this payload belongs to.
     pub stream: PesStream,
-    /// PES PTS in 90 kHz units (33-bit), if signalled.
+    /// PTS in 90 kHz units (33-bit), if signaled.
     pub pts_90k: Option<u64>,
-    /// PES payload bytes (elementary stream data).
     pub data: Bytes,
 }
 
@@ -56,9 +49,9 @@ struct PendingPes {
     data: BytesMut,
 }
 
-/// Incremental MPEG-TS demuxer: PAT/PMT PID discovery, adaptation-field
-/// handling, PES reassembly. Garbage between packets is skipped with a
-/// one-time resync log.
+/// Incremental MPEG-TS demuxer: PAT/PMT PID discovery and PES
+/// reassembly. Garbage between packets is skipped; the resync warning
+/// logs once.
 #[derive(Debug, Default)]
 pub struct TsDemuxer {
     buf: BytesMut,
@@ -76,22 +69,21 @@ impl TsDemuxer {
         Self::default()
     }
 
-    /// The discovered video PID, if PMT was seen.
     pub fn video_pid(&self) -> Option<u16> {
         self.video_pid
     }
 
-    /// The discovered audio PID, if PMT was seen.
     pub fn audio_pid(&self) -> Option<u16> {
         self.audio_pid
     }
 
-    /// True once after the PIDs were (re)discovered; for logging.
+    /// Returns true once after the PIDs change; for logging.
     pub fn take_streams_changed(&mut self) -> bool {
         std::mem::take(&mut self.streams_changed)
     }
 
-    /// Feeds one chunk; returns the PES payloads it completes.
+    /// Feed one chunk; returns the PES payloads it completes. A PES
+    /// completes only when the next PES starts, or at [`Self::finish`].
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<PesPayload> {
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
@@ -123,7 +115,7 @@ impl TsDemuxer {
         events
     }
 
-    /// Flushes the PES payloads under reassembly at end of stream.
+    /// Flush the PES payloads still under reassembly at end of stream.
     pub fn finish(&mut self) -> Vec<PesPayload> {
         [self.pending_video.take(), self.pending_audio.take()]
             .into_iter()
@@ -305,7 +297,7 @@ fn section_length(section: &[u8]) -> Option<usize> {
     Some((usize::from(b[0] & 0x0F) << 8) | usize::from(b[1]))
 }
 
-/// Sampling rates indexed by the ADTS sampling_frequency_index.
+/// Sampling rates by ADTS sampling_frequency_index.
 const SAMPLE_RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
     7_350,
@@ -317,6 +309,9 @@ const SAMPLE_RATES: [u32; 13] = [
 #[derive(Debug, Default)]
 pub struct AdtsSplitter {
     buf: BytesMut,
+    /// (profile, sampling_frequency_index, channels) of the last header
+    /// seen; the config is rebuilt only when this changes.
+    config_key: Option<(u8, u8, u8)>,
     config: Option<AudioConfig>,
     config_changed: bool,
 }
@@ -326,7 +321,7 @@ impl AdtsSplitter {
         Self::default()
     }
 
-    /// Feeds one chunk; returns raw AAC frames (header stripped).
+    /// Feed one chunk; returns raw AAC frames with ADTS headers stripped.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
@@ -364,30 +359,33 @@ impl AdtsSplitter {
             }
 
             // Derive/refresh the AudioSpecificConfig (ISO/IEC 14496-3):
-            // audioObjectType = ADTS profile + 1.
-            let object_type = profile + 1;
-            let asc = vec![
-                (object_type << 3) | (sfi >> 1),
-                ((sfi & 0x01) << 7) | (channels << 3),
-            ];
-            let sample_rate = SAMPLE_RATES
-                .get(usize::from(sfi))
-                .copied()
-                .unwrap_or(48_000);
-            let config = AudioConfig {
-                asc,
-                sample_rate,
-                channels,
-            };
-            if self.config.as_ref() != Some(&config) {
-                self.config = Some(config);
+            // audioObjectType = ADTS profile + 1. The config is fully
+            // determined by (profile, sfi, channels), so rebuild it only
+            // when those change instead of allocating one per frame.
+            let key = (profile, sfi, channels);
+            if self.config_key != Some(key) {
+                self.config_key = Some(key);
+                let object_type = profile + 1;
+                let asc = vec![
+                    (object_type << 3) | (sfi >> 1),
+                    ((sfi & 0x01) << 7) | (channels << 3),
+                ];
+                let sample_rate = SAMPLE_RATES
+                    .get(usize::from(sfi))
+                    .copied()
+                    .unwrap_or(48_000);
+                self.config = Some(AudioConfig {
+                    asc,
+                    sample_rate,
+                    channels,
+                });
                 self.config_changed = true;
             }
         }
         frames
     }
 
-    /// The derived audio config, once after each change (mirrors
+    /// Returns the audio config once after each change (mirrors
     /// [`crate::annexb::AuSplitter::take_codec_change`]).
     pub fn take_codec_change(&mut self) -> Option<AudioConfig> {
         if self.config_changed {

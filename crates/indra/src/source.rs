@@ -1,28 +1,25 @@
 //! Frame sources for the host role.
 //!
-//! [`FrameSource`] abstracts where media frames come from; for M2 the only
-//! implementation is [`SyntheticSource`], which generates patterned bytes so
-//! receivers can verify seq continuity and payload integrity. Real capture
-//! plugs in later behind the same trait.
+//! For M2 the only [`FrameSource`] is [`SyntheticSource`]: it makes
+//! patterned bytes so receivers can verify seq continuity and payload
+//! integrity. Real capture plugs in later behind the same trait.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use indra_core::stream::Frame;
 
-/// Produces media frames for distribution.
 pub trait FrameSource {
-    /// Returns the next frame.
     fn next_frame(&mut self) -> Frame;
 
-    /// How often [`Self::next_frame`] should be called.
+    /// How often to call [`Self::next_frame`].
     fn interval(&self) -> Duration;
 }
 
-/// Generates one patterned frame per interval.
+/// One patterned frame per interval.
 ///
-/// The payload is a deterministic function of `seq`, so receivers can verify
-/// integrity with [`verify_synthetic_payload`].
+/// The payload is a deterministic function of `seq`, so receivers can
+/// verify integrity with [`verify_synthetic_payload`].
 pub struct SyntheticSource {
     interval: Duration,
     payload_len: usize,
@@ -30,7 +27,6 @@ pub struct SyntheticSource {
 }
 
 impl SyntheticSource {
-    /// Creates a source producing frames of `payload_len` bytes every `interval`.
     pub fn new(interval: Duration, payload_len: usize) -> Self {
         Self {
             interval,
@@ -68,7 +64,6 @@ pub fn synthetic_payload(seq: u64, len: usize) -> Bytes {
     payload.freeze()
 }
 
-/// Checks `payload` against the expected pattern for `seq`.
 pub fn verify_synthetic_payload(seq: u64, payload: &[u8]) -> bool {
     payload
         .iter()
