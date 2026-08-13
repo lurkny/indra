@@ -27,7 +27,7 @@ const NAL_SLICE_IDR: u8 = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioTrackInfo<'a> {
-    /// AAC AudioSpecificConfig; goes into the esds DecoderSpecificInfo.
+    /// AAC `AudioSpecificConfig`; goes into the esds `DecoderSpecificInfo`.
     pub asc: &'a [u8],
     pub sample_rate: u32,
     pub channels: u8,
@@ -308,7 +308,7 @@ fn avc1(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// AVCDecoderConfigurationRecord (ISO/IEC 14496-15 §5.2.4.1), 4-byte NAL
+/// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 §5.2.4.1), 4-byte NAL
 /// length mode matching [`annexb_to_avcc`].
 fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -325,13 +325,13 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 }
 
 /// mp4a sample entry (ISO/IEC 14496-14) with an esds carrying the
-/// AudioSpecificConfig.
+/// `AudioSpecificConfig`.
 fn mp4a(info: AudioTrackInfo) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0; 6]); // reserved
     out.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
     out.extend_from_slice(&[0; 8]); // version + revision + vendor
-    out.extend_from_slice(&(info.channels as u16).to_be_bytes());
+    out.extend_from_slice(&u16::from(info.channels).to_be_bytes());
     out.extend_from_slice(&16u16.to_be_bytes()); // samplesize
     out.extend_from_slice(&[0; 4]); // pre_defined + reserved
     out.extend_from_slice(&(info.sample_rate << 16).to_be_bytes()); // 16.16 fixed
@@ -339,7 +339,7 @@ fn mp4a(info: AudioTrackInfo) -> Vec<u8> {
     out
 }
 
-/// ESDescriptor for MPEG-4 AAC carrying the AudioSpecificConfig.
+/// `ESDescriptor` for MPEG-4 AAC carrying the `AudioSpecificConfig`.
 fn esds(asc: &[u8]) -> Vec<u8> {
     let dec_specific = descriptor(0x05, asc);
     let mut dec_config_body = vec![
@@ -405,7 +405,7 @@ fn bx(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// FullBox header (version + 24-bit flags) + body content.
+/// `FullBox` header (version + 24-bit flags) + body content.
 fn full(version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(version);

@@ -76,14 +76,17 @@ impl CandidateTable {
         expired
     }
 
+    #[must_use]
     pub fn get(&self, id: &EndpointId) -> Option<&Candidate> {
         self.entries.get(id)
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -101,6 +104,7 @@ impl CandidateTable {
     /// `preferred` (e.g. our grandparent when healing) wins if eligible.
     /// Otherwise the lowest-depth candidate wins. Ties break on higher
     /// available capacity, then on id, so the result is deterministic.
+    #[must_use]
     pub fn select_parent(
         &self,
         self_id: &EndpointId,
