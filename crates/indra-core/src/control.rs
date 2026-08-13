@@ -14,44 +14,37 @@ pub fn control_topic() -> TopicId {
     TopicId::from_bytes(digest.into())
 }
 
-/// Messages exchanged on the control gossip topic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
-    /// A node announces itself and its position in the distribution tree.
+    /// A node announces itself and its position in the tree.
     Announce {
-        /// The announcing endpoint.
         endpoint_id: EndpointId,
-        /// How many children this node is willing to serve.
+        /// Maximum number of children this node will serve.
         capacity: u32,
         /// Hop distance from the stream root.
         depth: u32,
-        /// Current parent in the tree, if any.
         parent: Option<EndpointId>,
     },
-    /// The root publishes static information about the stream.
+    /// The root publishes static stream information.
     StreamMeta {
-        /// The stream root (source) endpoint.
         root: EndpointId,
-        /// Stream epoch, bumped on stream restart.
+        /// Bumped on stream restart.
         epoch: u64,
-        /// Opaque codec/container header needed to decode the stream.
+        /// Opaque codec/container header. Receivers need it to decode the stream.
         header: Vec<u8>,
     },
-    /// Hint that a node's parent went down, prompting re-parenting.
+    /// Hint that a node's parent went down. Triggers re-parenting.
     ParentDown {
-        /// The endpoint reporting the loss.
+        /// The endpoint that reports the loss.
         endpoint_id: EndpointId,
-        /// The parent that is considered down.
         parent: EndpointId,
     },
 }
 
-/// Encodes a control message for broadcast on the gossip topic.
 pub fn encode(message: &ControlMessage) -> Result<Vec<u8>, postcard::Error> {
     postcard::to_stdvec(message)
 }
 
-/// Decodes a control message received from the gossip topic.
 pub fn decode(bytes: &[u8]) -> Result<ControlMessage, postcard::Error> {
     postcard::from_bytes(bytes)
 }

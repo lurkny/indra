@@ -1,26 +1,25 @@
 //! Local playback: remuxes the data plane into low-latency HLS (fMP4) and
-//! serves it over HTTP on 127.0.0.1, plus a minimal player page.
+//! serves it over HTTP on 127.0.0.1, with a minimal player page.
 //!
 //! The segmenter taps the node's [`Distributor`] broadcast, so a watcher
-//! remuxes exactly the frames it forwards. Video AUs are cut into ~1 s
-//! segments (at least `fps` AUs, cut at the next keyframe so every segment
-//! starts with an IDR and is independently decodable); audio samples ride
-//! along in a second traf. Late HTTP clients join at the live edge; video
-//! before the first keyframe and audio before the first segment start are
+//! remuxes the same frames it forwards. Video AUs are cut into ~1 s
+//! segments (at least `fps` AUs, cut at the next keyframe, so each segment
+//! starts with an IDR and decodes on its own). Audio samples ride along in
+//! a second traf. Late HTTP clients join at the live edge; video before
+//! the first keyframe and audio before the first segment start are
 //! dropped.
 //!
-//! Timestamp policy: the emitted media timeline is DETERMINISTIC — each
-//! track advances by nominal per-sample durations (video: 90000/fps ticks
-//! per AU; audio: 1024 samples in 90 kHz), so per-track tfdt is exactly
-//! contiguous across segments and EXTINF equals the segment's true media
-//! duration. Frame `timestamp_ms` values (source PTS in TS mode, arrival
-//! wall-clock in Annex B mode) are only used to LOG source-clock
-//! irregularity (x264 dup/drop), never for timing: hls.js builds its
-//! expected timeline from EXTINF while MSE lands content per tfdt, and
-//! deriving either from arrival jitter makes the two timelines diverge at
-//! every segment boundary (the bufferNudgeOnStall loop). Loss handling
-//! follows the same rule: holes are closed (and logged) rather than
-//! emitted as discontinuities.
+//! Timestamp policy: the media timeline is deterministic. Each track
+//! advances by nominal per-sample durations (video: 90000/fps ticks per
+//! AU; audio: 1024 samples at 90 kHz). So per-track tfdt is contiguous
+//! across segments and EXTINF equals the segment's true media duration.
+//! Frame `timestamp_ms` (source PTS in TS mode, arrival wall-clock in
+//! Annex B mode) only logs source-clock irregularity (x264 dup/drop).
+//! Never use it for timing: hls.js builds its timeline from EXTINF and
+//! MSE lands content per tfdt, so arrival-jitter timing makes the two
+//! diverge at each segment boundary (the bufferNudgeOnStall loop). Losses
+//! follow the same rule: close holes (and log them); do not emit
+//! discontinuities.
 
 use std::{
     collections::VecDeque,
@@ -42,21 +41,19 @@ use tokio::{net::TcpListener, sync::broadcast};
 use tracing::{debug, info, warn};
 
 use crate::{
-    annexb::{au_contains_idr, parse_sps_dimensions},
+    annexb::parse_sps_dimensions,
     data_plane::Distributor,
     fmp4::{self, AudioTrackInfo, TIMESCALE, TrackSamples},
 };
 
-/// Default HTTP port for the playback server.
 pub const DEFAULT_PORT: u16 = 8800;
 
-/// Segments kept in the sliding window / playlist.
+/// Segments kept in the sliding playlist window.
 const WINDOW: usize = 6;
 
 const PLAYER_HTML: &str = include_str!("player.html");
 
-/// Shared remux state: latest codec config, the init segment built from it,
-/// and the sliding window of media segments.
+/// Shared remux state: codec config, init segment, sliding segment window.
 pub struct LiveState {
     inner: Mutex<LiveInner>,
 }
@@ -73,7 +70,7 @@ struct LiveInner {
     last_ts: [Option<u64>; 2],
     /// Last seq per stream (wire format v2: seq is per stream).
     last_seq: [Option<u64>; 2],
-    /// (dts_ticks, AVCC payload) of AUs collected for the not-yet-cut segment.
+    /// (dts_ticks, AVCC payload) of AUs for the not-yet-cut segment.
     pending_video: Vec<(u64, Bytes)>,
     /// (dts_ticks, raw AAC frame) buffered for upcoming segments.
     pending_audio: Vec<(u64, Bytes)>,
@@ -89,10 +86,9 @@ impl LiveState {
         })
     }
 
-    /// Stores the codec config from `StreamMeta` and builds the init
-    /// segment. Until this is called, HTTP handlers answer 503. A changed
-    /// header rebuilds the init segment in place (proper re-init needs an
-    /// epoch bump — future work).
+    /// Stores the codec config and builds the init segment. HTTP handlers
+    /// answer 503 until this is called. A changed header rebuilds the init
+    /// segment in place; full re-init needs an epoch bump (future work).
     pub fn set_header(&self, header: StreamHeader) {
         let dims = parse_sps_dimensions(&header.sps).unwrap_or_else(|| {
             warn!("could not parse SPS dimensions, defaulting to 0x0");
@@ -116,10 +112,10 @@ impl LiveState {
         inner.header = Some(header);
     }
 
-    /// Buffers one video AU (already AVCC-converted) and cuts a segment when
-    /// at least `fps` AUs are buffered and a keyframe arrives — every
-    /// segment then starts with an IDR and decodes independently. AUs before
-    /// the first keyframe are dropped. Called by the segmenter task.
+    /// Buffers one video AU (AVCC). Cuts a segment when at least `fps`
+    /// AUs are buffered and a keyframe arrives, so each segment starts
+    /// with an IDR. Drops AUs before the first keyframe. Called by the
+    /// segmenter task.
     fn push_video(&self, avcc: Bytes, seq: u64, is_idr: bool, ts_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
         let Some(header) = &inner.header else {
@@ -137,8 +133,8 @@ impl LiveState {
 
         log_irregular(&mut inner.last_ts[0], ts_ms, 1000 / fps.max(1), "video");
 
-        // Deterministic timeline: nominal ticks per AU, arrival timestamps
-        // are never used for timing.
+        // Deterministic timeline: nominal ticks per AU; never use
+        // arrival timestamps for timing.
         let nominal_ticks = u64::from(TIMESCALE) / fps;
         let dts = inner.video_next_dts;
         inner.video_next_dts += nominal_ticks;
@@ -148,18 +144,18 @@ impl LiveState {
         inner.pending_video.push((dts, avcc));
     }
 
-    /// Buffers one raw AAC frame for upcoming segments. Audio before the
-    /// first video AU (i.e. before the first IDR-aligned segment start) is
-    /// dropped.
+    /// Buffers one raw AAC frame. Drops audio before the first video AU
+    /// (the first IDR-aligned segment start).
     fn push_audio(&self, sample: Bytes, seq: u64, ts_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(header) = inner.header.clone() else {
-            return;
+        let Some(sample_rate) = inner
+            .header
+            .as_ref()
+            .and_then(|h| h.audio.as_ref())
+            .map(|a| u64::from(a.sample_rate).max(1))
+        else {
+            return; // no codec config yet, or a video-only stream: drop audio
         };
-        let Some(audio) = &header.audio else {
-            return; // video-only stream: drop audio
-        };
-        let sample_rate = u64::from(audio.sample_rate).max(1);
         if inner.segments.is_empty() && inner.pending_video.is_empty() {
             return; // before the first segment start
         }
@@ -222,8 +218,8 @@ enum Dedupe {
     Duplicate,
 }
 
-/// Per-stream duplicate/reparent handling on `seq`. Small backward jumps
-/// (re-parent overlap) are duplicates; large ones are rebaselines — the
+/// Per-stream duplicate handling on `seq`. Treats small backward jumps
+/// (re-parent overlap) as duplicates and large ones as rebaselines. The
 /// emitted timeline stays contiguous either way.
 fn dedupe(
     last_seq: &mut Option<u64>,
@@ -244,9 +240,9 @@ fn dedupe(
     Dedupe::Accept
 }
 
-/// Notes a source clock that deviates strongly from the nominal frame
-/// cadence (x264 dup/drop, capture hiccups). Debug level: irrelevant to
-/// the emitted timeline, useful when diagnosing the source.
+/// Logs a source clock that deviates strongly from the nominal frame
+/// cadence (x264 dup/drop, capture hiccups). Debug level: does not affect
+/// the emitted timeline; helps diagnose the source.
 fn log_irregular(last_ts: &mut Option<u64>, ts_ms: u64, nominal_ms: u64, stream: &'static str) {
     if let Some(last) = *last_ts {
         let delta = ts_ms.saturating_sub(last);
@@ -261,34 +257,41 @@ fn log_irregular(last_ts: &mut Option<u64>, ts_ms: u64, nominal_ms: u64, stream:
 }
 
 /// Cuts the pending video AUs into a media segment covering
-/// `[segment start, next_segment_base_ticks)`, with audio samples in the
-/// same range, and slides the window. Per construction the video track's
-/// tfdt is exactly contiguous: the next segment's base is the previous
-/// base plus the sum of its sample durations.
+/// `[segment start, next_segment_base_ticks)`, with the audio samples in
+/// the same range, and slides the window. The video track's tfdt is
+/// contiguous by construction: each segment's base is the previous base
+/// plus the sum of its sample durations.
 fn cut_segment(inner: &mut LiveInner, next_segment_base_ticks: u64) {
-    let Some(header) = inner.header.clone() else {
+    // Copy the scalars; cloning the header per segment is wasteful, and
+    // the borrow would block the mutations below.
+    let Some((fps, audio_sample_rate, has_audio)) = inner.header.as_ref().map(|h| {
+        (
+            u64::from(h.fps.max(1)),
+            h.audio.as_ref().map_or(48_000, |a| a.sample_rate),
+            h.audio.is_some(),
+        )
+    }) else {
         return;
     };
-    let fps = u64::from(header.fps.max(1));
     let video_nominal_ticks = (u64::from(TIMESCALE) / fps) as u32;
 
     let pending = std::mem::take(&mut inner.pending_video);
     let Some(&(seg_base_ticks, _)) = pending.first() else {
         return;
     };
+    // Move the payloads out of the pending list (avoids per-sample
+    // refcount bumps).
     let video_samples: Vec<(u32, Bytes)> = pending
-        .iter()
-        .map(|(_, payload)| (video_nominal_ticks, payload.clone()))
+        .into_iter()
+        .map(|(_, payload)| (video_nominal_ticks, payload))
         .collect();
 
     // Audio: drain everything buffered since the last cut. Pre-join audio
     // was already dropped at push time, and the audio clock advances
-    // nominally per frame, so the audio track's tfdt chain is exactly
-    // contiguous across segments — assigning frames by video time range
-    // instead would drop late-arriving frames and tear the chain.
-    let audio_nominal_ticks = (1024 * u64::from(TIMESCALE)
-        / u64::from(header.audio.as_ref().map_or(48_000, |a| a.sample_rate)))
-        as u32;
+    // nominally per frame, so the audio track's tfdt chain is contiguous
+    // across segments. Assigning frames by video time range instead would
+    // drop late-arriving frames and tear the chain.
+    let audio_nominal_ticks = (1024 * u64::from(TIMESCALE) / u64::from(audio_sample_rate)) as u32;
     let audio_base_ticks = inner
         .pending_audio
         .first()
@@ -301,7 +304,7 @@ fn cut_segment(inner: &mut LiveInner, next_segment_base_ticks: u64) {
 
     let n = inner.next_segment;
     inner.next_segment += 1;
-    let audio_track = header.audio.as_ref().map(|_| TrackSamples {
+    let audio_track = has_audio.then(|| TrackSamples {
         track_id: fmp4::AUDIO_TRACK_ID,
         base_dts: audio_base_ticks,
         samples: &audio_samples,
@@ -340,9 +343,10 @@ pub async fn run_segmenter(state: Arc<LiveState>, distributor: Arc<Distributor>)
                 };
                 match frame.stream {
                     Stream::Video => {
-                        let is_idr = au_contains_idr(&frame.payload);
+                        // One scan converts Annex B to AVCC and reports
+                        // IDR-ness (the cut point).
                         let mut avcc = Vec::with_capacity(frame.payload.len());
-                        fmp4::annexb_to_avcc(&frame.payload, &mut avcc);
+                        let (_, is_idr) = fmp4::annexb_to_avcc(&frame.payload, &mut avcc);
                         state.push_video(Bytes::from(avcc), frame.seq, is_idr, frame.timestamp_ms);
                     }
                     Stream::Audio => {
@@ -359,9 +363,9 @@ pub async fn run_segmenter(state: Arc<LiveState>, distributor: Arc<Distributor>)
 }
 
 /// Serves the player page, playlist, init segment, and media segments on
-/// 127.0.0.1. If `port` is taken, falls back to an ephemeral port. Opens the
-/// player page in a browser unless `no_open`. Runs until the task is
-/// aborted or the server fails.
+/// 127.0.0.1. Falls back to an ephemeral port if `port` is taken. Opens
+/// the player page in a browser unless `no_open`. Runs until aborted or
+/// the server fails.
 pub async fn serve(state: Arc<LiveState>, port: u16, no_open: bool) -> Result<()> {
     let app = Router::new()
         .route("/", get(player))
@@ -390,7 +394,7 @@ pub async fn serve(state: Arc<LiveState>, port: u16, no_open: bool) -> Result<()
     axum::serve(listener, app).await.context("playback server")
 }
 
-/// Opens `url` in the system browser (best effort, Linux/xdg-open).
+/// Opens `url` via xdg-open (best effort).
 fn open_browser(url: &str) {
     match std::process::Command::new("xdg-open").arg(url).spawn() {
         Ok(_) => info!(url, "opened player page in browser"),
@@ -475,7 +479,7 @@ mod tests {
         Bytes::from(vec![0, 0, 0, 2, 0x41, byte])
     }
 
-    /// Timestamp for frame `i` at `fps` (ms), standing in for source PTS.
+    /// Timestamp for frame `i` at `fps` (ms); stands in for source PTS.
     fn ts(i: u64, fps: u64) -> u64 {
         i * 1000 / fps
     }
@@ -488,8 +492,8 @@ mod tests {
         state.push_video(au(1), 1, false, ts(1, 2));
         assert!(state.playlist().is_none());
 
-        // From seq 2 on, every 4th AU is an IDR. With fps=2, cuts happen at
-        // each IDR once pending >= 2 → segments of 4 AUs starting with IDR.
+        // From seq 2 on, every 4th AU is an IDR. With fps=2, each IDR
+        // cuts once pending >= 2 → segments of 4 AUs starting with IDR.
         for i in 2..26u64 {
             state.push_video(au(i as u8), i, i % 4 == 2, ts(i, 2));
         }

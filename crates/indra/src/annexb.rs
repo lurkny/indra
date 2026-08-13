@@ -1,13 +1,12 @@
 //! H.264 Annex B elementary-stream reader: splits a `.h264` file into
 //! access units (AUs), extracts SPS/PPS, and serves it as a [`FrameSource`].
 //!
-//! AU-splitting heuristic: a new AU starts at an access-unit delimiter
-//! (NAL type 9) or at a slice NAL (type 1 or 5) whose `first_mb_in_slice`
-//! is 0 — the first slice of a frame, IDR or not. (Checking IDR-ness alone
-//! is wrong for sliced encodes: an IDR frame's 2nd/3rd slices are also
-//! type 5 but belong to the same AU.) Non-VCL NALs (SPS/PPS/SEI/AUD) attach
-//! to the AU they precede. This handles both AUD-delimited streams and
-//! sliced multi-slice-per-frame encodes (e.g. x264 sliced threads).
+//! A new AU starts at an access-unit delimiter (NAL type 9) or at a slice
+//! NAL (type 1 or 5) whose `first_mb_in_slice` is 0. Checking IDR-ness alone
+//! is wrong for sliced encodes: the 2nd/3rd slices of an IDR frame are also
+//! type 5 but belong to the same AU. Non-VCL NALs (SPS/PPS/SEI/AUD) attach
+//! to the AU they precede. This handles AUD-delimited streams and
+//! multi-slice-per-frame encodes (e.g. x264 sliced threads).
 
 use std::{io, ops::Range, path::Path, time::Duration};
 
@@ -34,10 +33,7 @@ pub struct ParsedStream {
     pub pps: Vec<u8>,
 }
 
-/// Parses an Annex B stream into access units and extracts SPS/PPS.
 pub fn parse_annexb(data: &[u8]) -> ParsedStream {
-    let nals = find_nals(data);
-
     let mut aus = Vec::new();
     let mut sps = Vec::new();
     let mut pps = Vec::new();
@@ -46,30 +42,29 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
     let mut tail_start: Option<usize> = None;
     let mut has_slices = false;
 
-    for (sc_off, nal) in &nals {
-        let sc_off = *sc_off;
+    for (sc_off, nal) in nal_ranges(data) {
         let Some(&header) = data.get(nal.start) else {
             continue;
         };
+        let nal_data = &data[nal];
         let nal_type = header & 0x1F;
 
         if nal_type == NAL_SPS && sps.is_empty() {
-            sps = data[nal.clone()].to_vec();
+            sps = nal_data.to_vec();
         }
         if nal_type == NAL_PPS && pps.is_empty() {
-            pps = data[nal.clone()].to_vec();
+            pps = nal_data.to_vec();
         }
 
         let starts_new = match nal_type {
             NAL_AUD => true,
-            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => first_mb_in_slice(&data[nal.clone()]) == Some(0),
+            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => first_mb_in_slice(nal_data) == Some(0),
             _ => false,
         };
 
         if nal_type == NAL_AUD || nal_type == NAL_SLICE_IDR || nal_type == NAL_SLICE_NON_IDR {
             if starts_new && has_slices {
-                // Trailing non-VCL NALs (e.g. SPS/PPS after the last slice)
-                // belong to the next AU, not this one.
+                // Trailing non-VCL NALs belong to the next AU, not this one.
                 let cut = tail_start.unwrap_or(sc_off);
                 aus.push(cur_start.unwrap()..cut);
                 cur_start = Some(tail_start.unwrap_or(sc_off));
@@ -98,24 +93,18 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
     ParsedStream { aus, sps, pps }
 }
 
-/// Locates all NAL units: returns (start-code offset, NAL payload range)
-/// pairs. The payload range starts after the start code and ends at the
-/// next start code (or EOF), including any trailing zero bytes.
-pub(crate) fn find_nals(data: &[u8]) -> Vec<(usize, Range<usize>)> {
-    let mut starts = Vec::new();
-    let mut from = 0;
-    while let Some((off, sc_len)) = find_start_code(data, from) {
-        starts.push((off, sc_len));
-        from = off + sc_len;
-    }
-    starts
-        .iter()
-        .enumerate()
-        .map(|(idx, &(off, sc_len))| {
-            let end = starts.get(idx + 1).map_or(data.len(), |&(next, _)| next);
-            (off, off + sc_len..end)
-        })
-        .collect()
+/// Yields (start-code offset, NAL payload range) pairs for every NAL unit.
+/// The payload range starts after the start code and ends at the next start
+/// code or EOF, including trailing zero bytes. Allocation-free.
+pub(crate) fn nal_ranges(data: &[u8]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+    let mut current = find_start_code(data, 0);
+    std::iter::from_fn(move || {
+        let (off, sc_len) = current?;
+        let next = find_start_code(data, off + sc_len);
+        current = next;
+        let end = next.map_or(data.len(), |(next_off, _)| next_off);
+        Some((off, off + sc_len..end))
+    })
 }
 
 /// Finds the next Annex B start code (`00 00 01` or `00 00 00 01`) at or
@@ -137,31 +126,28 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 }
 
 /// Reads `first_mb_in_slice` (the first `ue(v)` of the slice header) from a
-/// slice NAL. `nal` starts at the NAL header byte.
+/// slice NAL. `nal` starts at the NAL header byte. Reads from the EBSP and
+/// skips emulation-prevention bytes on the fly; no RBSP copy.
 pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
-    let rbsp = ebsp_to_rbsp(&nal[1..]);
-    BitReader::new(&rbsp).read_ue()
+    EbspBitReader::new(nal.get(1..)?).read_ue()
 }
 
 /// Incremental Annex B AU splitter for live streams (e.g. stdin ingest).
 ///
-/// Feed arbitrary byte chunks with [`AuSplitter::feed`]; a complete AU is
-/// emitted as soon as the *next* AU's boundary start code becomes visible.
-/// Boundary rules match [`parse_annexb`]: an AUD or a slice with
-/// `first_mb_in_slice == 0` starts a new AU; non-VCL NALs attach to the AU
-/// they precede — for a live stream this simply means everything up to the
-/// boundary start code is emitted as one AU. Start codes split across
-/// chunk boundaries are handled; SPS/PPS are captured as they pass by (see
-/// [`AuSplitter::take_codec_change`]).
+/// Feed byte chunks with [`AuSplitter::feed`]. A complete AU is emitted when
+/// the next AU's boundary start code becomes visible. Boundary rules match
+/// [`parse_annexb`]. Start codes split across chunk boundaries are handled.
+/// SPS/PPS are captured as they pass by; see
+/// [`AuSplitter::take_codec_change`].
 #[derive(Debug, Default)]
 pub struct AuSplitter {
     /// Unprocessed bytes (current AU in progress + scanning tail).
     buf: BytesMut,
     /// Where the current AU starts; `None` before the first start code.
     au_start: Option<usize>,
-    /// Resume position for start-code scanning. Only ever advances past
-    /// fully processed start codes, so codes are never classified twice
-    /// and split codes are re-found once complete.
+    /// Resume position for start-code scanning. Advances only past fully
+    /// processed start codes, so codes are never classified twice and split
+    /// codes are re-found when complete.
     scan_from: usize,
     /// Start of the last fully processed start code (offset + length).
     last_sc: Option<(usize, usize)>,
@@ -177,14 +163,14 @@ impl AuSplitter {
         Self::default()
     }
 
-    /// Feeds one chunk of the live stream. Returns the AUs completed by it
-    /// (usually zero or one; large chunks can complete several).
+    /// Feeds one chunk of the stream. Returns the AUs it completes (usually
+    /// zero or one; large chunks can complete several).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         self.buf.extend_from_slice(chunk);
         let mut emitted_ranges = Vec::new();
 
         while let Some((sc_off, sc_len)) = find_start_code(&self.buf, self.scan_from) {
-            // Classifying needs at least the NAL header byte; slice NALs
+            // Classification needs at least the NAL header byte; slice NALs
             // need a few more for first_mb_in_slice. Wait for more data.
             let Some(&header) = self.buf.get(sc_off + sc_len) else {
                 break;
@@ -236,7 +222,7 @@ impl AuSplitter {
             self.scan_from = sc_off + sc_len;
         }
 
-        // Materialize the completed AUs (slices of the buffer, zero-copy),
+        // Materialize the completed AUs (zero-copy slices of the buffer),
         // then drain the processed prefix.
         let mut emitted = Vec::with_capacity(emitted_ranges.len());
         let mut consumed = 0;
@@ -257,8 +243,8 @@ impl AuSplitter {
         emitted
     }
 
-    /// Flushes the final AU at end of stream. Call on EOF; the splitter
-    /// must not be used afterwards.
+    /// Flushes the final AU at end of stream. Call on EOF. Do not use the
+    /// splitter afterwards.
     pub fn finish(&mut self) -> Vec<Bytes> {
         let mut emitted = Vec::new();
         if self.has_slices
@@ -289,8 +275,8 @@ impl AuSplitter {
     }
 
     /// Returns the current SPS/PPS once both are known, at most once per
-    /// change (a mid-stream SPS/PPS change, e.g. a resolution switch, is
-    /// reported again). `None` until then.
+    /// change. A mid-stream change (e.g. a resolution switch) is reported
+    /// again. `None` until then.
     pub fn take_codec_change(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.codec_changed
             && let (Some(sps), Some(pps)) = (&self.sps, &self.pps)
@@ -317,7 +303,70 @@ fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Minimal bit reader for Exp-Golomb coded fields.
+/// Bit reader that skips emulation-prevention bytes (`00 00 03` → `00 00`)
+/// on the fly, so short fields can be read without an RBSP copy.
+struct EbspBitReader<'a> {
+    ebsp: &'a [u8],
+    byte_pos: usize,
+    /// The byte currently being read, and the next unread bit within it.
+    current: u8,
+    bit_pos: u8,
+    /// Consecutive zero bytes consumed, for emulation-prevention detection.
+    zeros: u8,
+}
+
+impl<'a> EbspBitReader<'a> {
+    fn new(ebsp: &'a [u8]) -> Self {
+        Self {
+            ebsp,
+            byte_pos: 0,
+            current: 0,
+            bit_pos: 0,
+            zeros: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit_pos == 0 {
+            // Pull the next RBSP byte, skipping emulation-prevention bytes.
+            loop {
+                let &b = self.ebsp.get(self.byte_pos)?;
+                self.byte_pos += 1;
+                if self.zeros >= 2 && b == 3 {
+                    self.zeros = 0;
+                    continue;
+                }
+                self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+                self.current = b;
+                break;
+            }
+        }
+        let bit = (self.current >> (7 - self.bit_pos)) & 1;
+        self.bit_pos = (self.bit_pos + 1) % 8;
+        Some(u32::from(bit))
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..n {
+            value = (value << 1) | self.read_bit()?;
+        }
+        Some(value)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        let suffix = self.read_bits(leading_zeros).unwrap_or(0);
+        Some((1u32 << leading_zeros) - 1 + suffix)
+    }
+}
+
 struct BitReader<'a> {
     bytes: &'a [u8],
     bit_pos: usize,
@@ -343,7 +392,6 @@ impl<'a> BitReader<'a> {
         Some(value)
     }
 
-    /// Reads an unsigned Exp-Golomb value `ue(v)`.
     fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0;
         while self.read_bit()? == 0 {
@@ -356,21 +404,14 @@ impl<'a> BitReader<'a> {
         Some((1u32 << leading_zeros) - 1 + suffix)
     }
 
-    /// Reads a signed Exp-Golomb value `se(v)`.
     fn read_se(&mut self) -> Option<i32> {
         let k = self.read_ue()? as i32;
         Some(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 })
     }
 }
 
-/// Whether an access unit contains an IDR slice NAL (i.e. starts a GOP).
-pub(crate) fn au_contains_idr(au: &[u8]) -> bool {
-    find_nals(au)
-        .iter()
-        .any(|(_, nal)| au.get(nal.start).is_some_and(|h| h & 0x1F == NAL_SLICE_IDR))
-}
-
-/// Returns the `profile_idc` of an SPS NAL (starting at the NAL header byte).
+/// Returns `profile_idc` from an SPS NAL. `sps` starts at the NAL header
+/// byte.
 pub fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
     if sps.first()? & 0x1F != NAL_SPS {
         return None;
@@ -378,10 +419,10 @@ pub fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
     sps.get(1).copied()
 }
 
-/// Logs a warning if the SPS describes a stream browsers can't decode via
+/// Logs a warning if the SPS shows a stream that browsers cannot decode via
 /// MSE (anything but 8-bit 4:2:0: Baseline/Main/Extended/High). A common
-/// cause is x11grab RGB input encoded by x264 as High 4:4:4 (profile 244) —
-/// the fix is `-pix_fmt yuv420p` on the ffmpeg command line.
+/// cause is x11grab RGB input encoded by x264 as High 4:4:4 (profile 244).
+/// Fix: `-pix_fmt yuv420p` on the ffmpeg command line.
 pub fn warn_if_browser_incompatible(sps: &[u8]) {
     match sps_profile_idc(sps) {
         Some(66 | 77 | 88 | 100) => {}
@@ -393,8 +434,8 @@ pub fn warn_if_browser_incompatible(sps: &[u8]) {
     }
 }
 
-/// Parses picture dimensions from an SPS NAL (starting at the NAL header
-/// byte). Returns `(width, height)` in pixels.
+/// Parses picture dimensions from an SPS NAL. `sps` starts at the NAL header
+/// byte. Returns `(width, height)` in pixels.
 pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     if sps.first()? & 0x1F != NAL_SPS {
         return None;
@@ -468,7 +509,7 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         }
     }
 
-    // Crop units (H.264 §7.4.2.1.1, 4:2:0 unless signalled otherwise).
+    // Crop units (H.264 §7.4.2.1.1, 4:2:0 unless signaled otherwise).
     let (sub_width_c, sub_height_c) = match chroma_format_idc {
         0 => (1, 1), // monochrome
         1 => (2, 2), // 4:2:0
@@ -536,7 +577,6 @@ impl AnnexBSource {
         }
     }
 
-    /// Number of access units in the file (one loop of the "stream").
     pub fn au_count(&self) -> usize {
         self.aus.len()
     }
@@ -566,8 +606,8 @@ impl FrameSource for AnnexBSource {
 mod tests {
     use super::*;
 
-    /// Real x264 SPS from a 320x240 High-profile encode (contains an
-    /// emulation-prevention sequence that must be stripped).
+    /// Real x264 SPS from a 320x240 High-profile encode. Contains an
+    /// emulation-prevention sequence that must be stripped.
     const X264_SPS: &[u8] = &[
         0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
         0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
@@ -630,7 +670,7 @@ mod tests {
         let frame1 = slice(0, false);
         let frame2 = slice(0, false);
 
-        // First frame in: nothing emitted yet (no following boundary seen).
+        // Nothing emitted yet: no following boundary seen.
         assert!(splitter.feed(&sps).is_empty());
         assert!(splitter.feed(&pps).is_empty());
         assert!(splitter.feed(&frame1).is_empty());
@@ -645,7 +685,6 @@ mod tests {
         let (sps, pps) = splitter.take_codec_change().unwrap();
         assert_eq!(sps[0], NAL_SPS);
         assert_eq!(pps[0], NAL_PPS);
-        // No further changes reported.
         assert!(splitter.take_codec_change().is_none());
     }
 
@@ -657,7 +696,7 @@ mod tests {
         stream.extend(nal(NAL_AUD, &[0x10]));
         stream.extend(slice(0, true));
 
-        // Feed one byte at a time: maximal split torture.
+        // Feed one byte at a time to test split start codes.
         let mut splitter = AuSplitter::new();
         let mut emitted = Vec::new();
         for byte in &stream {
@@ -695,7 +734,7 @@ mod tests {
         let emitted = splitter.finish();
         assert_eq!(emitted.len(), 1);
         assert_eq!(&emitted[0][..], &stream[..]);
-        // Trailing SPS/PPS were captured at finish time too.
+        // Trailing SPS/PPS are captured at finish time too.
         assert!(splitter.take_codec_change().is_some());
     }
 
@@ -764,7 +803,7 @@ mod tests {
 
     #[test]
     fn multi_slice_idr_frame_stays_one_au() {
-        // x264 sliced-threads style: the IDR frame has three type-5 slices
+        // x264 sliced-threads style: an IDR frame has three type-5 slices
         // (first_mb 0, 100, 200). They must not be split apart.
         let mut stream = Vec::new();
         stream.extend(nal(NAL_SPS, &[0xAA]));

@@ -2,10 +2,10 @@
 //! from gossip-learned candidates, and healing on parent loss.
 //!
 //! One [`TreeNode`] task owns the watcher's tree state. It consumes decoded
-//! control messages from the gossip pump, ticks every [`ANNOUNCE_INTERVAL`]
-//! to expire candidates, re-evaluate its parent, and announce itself, and
-//! reacts to the upstream task ending (parent loss) by selecting a new
-//! parent — preferring the grandparent when known.
+//! control messages from the gossip pump. Every [`ANNOUNCE_INTERVAL`] it
+//! expires candidates, re-evaluates its parent, and announces itself. When
+//! the upstream task ends (parent loss), it selects a new parent and
+//! prefers the grandparent if known.
 
 use std::{
     collections::HashSet,
@@ -29,10 +29,10 @@ use crate::data_plane::{Distributor, PayloadCheck, run_upstream};
 
 /// How often nodes announce themselves and re-evaluate their parent.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
-/// Candidates not re-announced within this window are forgotten.
+/// Drop a candidate if it does not re-announce within this window.
 const CANDIDATE_TTL: Duration = Duration::from_secs(15);
 
-/// Broadcasts a control message on the gossip topic, logging failures.
+/// Broadcast a control message on the gossip topic. Log failures.
 pub async fn broadcast_control(sender: &GossipSender, message: &ControlMessage) {
     match control::encode(message) {
         Ok(bytes) => {
@@ -52,17 +52,17 @@ pub struct TreeNode {
     table: CandidateTable,
     self_id: EndpointId,
     root: EndpointId,
-    /// Pinned parent (`--parent-ticket`): disables selection and healing;
-    /// we always try to (re)connect to this address.
+    /// Pinned parent from `--parent-ticket`. Disables selection and healing.
+    /// Always reconnect to this address.
     pinned: Option<EndpointAddr>,
-    /// Where to connect initially when not pinned (the host ticket).
+    /// Initial connect target when not pinned: the host ticket.
     initial_addr: EndpointAddr,
     parent: Option<EndpointId>,
-    /// Last known depth; announced as [`ORPHAN_DEPTH`] while parentless.
+    /// Last known depth. Announced as [`ORPHAN_DEPTH`] while parentless.
     depth: Option<u32>,
     upstream: Option<JoinHandle<()>>,
-    /// Shared payload-verification mode, set from `StreamMeta` by the gossip
-    /// pump and read by every upstream task.
+    /// Payload-verification mode shared with every upstream task. The gossip
+    /// pump sets it from `StreamMeta`.
     check: Arc<Mutex<PayloadCheck>>,
 }
 
@@ -120,7 +120,7 @@ impl TreeNode {
         }
     }
 
-    /// Connects to the pinned parent, or to the host ticket's address.
+    /// Connect to the pinned parent, or to the host ticket if not pinned.
     async fn connect_initial(&mut self) {
         let target = self
             .pinned
@@ -129,9 +129,9 @@ impl TreeNode {
         match self.endpoint.connect(target.clone(), STREAM_ALPN).await {
             Ok(conn) => {
                 self.parent = Some(target.id);
-                // Without a candidate entry the depth is unknown until the
-                // parent's first Announce; the host is depth 0, so the
-                // unpinned initial guess is 1.
+                // A pinned parent has no candidate entry, so its depth stays
+                // unknown until its first Announce. The host is depth 0, so
+                // the unpinned initial guess is 1.
                 self.depth = if self.pinned.is_some() { None } else { Some(1) };
                 info!(parent = %target.id, pinned = self.pinned.is_some(), "connected to initial parent");
                 self.spawn_upstream(conn);
@@ -157,9 +157,9 @@ impl TreeNode {
         }));
     }
 
-    /// The upstream task ended: the parent is gone. Broadcast a `ParentDown`
-    /// hint and heal immediately (unless pinned — then we simply reconnect
-    /// on the next tick).
+    /// The upstream task ended, so the parent is gone. Broadcast a
+    /// `ParentDown` hint and heal now. If pinned, reconnect on the next tick
+    /// instead.
     async fn on_upstream_ended(&mut self) {
         let Some(lost) = self.parent.take() else {
             return;
@@ -180,16 +180,16 @@ impl TreeNode {
         }
     }
 
-    /// Periodic maintenance: expire stale candidates, re-evaluate our parent,
+    /// Periodic maintenance: expire stale candidates, re-evaluate the parent,
     /// announce ourselves.
     async fn on_tick(&mut self) {
         for id in self.table.expire(CANDIDATE_TTL, Instant::now()) {
             info!(%id, "candidate expired");
         }
 
-        // If we have lost sight of the root (e.g. it restarted and re-joined
-        // the gossip swarm with no bootstrap peers of its own), nudge gossip
-        // to re-dial it so its announces reach us again.
+        // If the root is missing from the table, make gossip re-dial it.
+        // The root can restart and re-join the swarm with no bootstrap peers;
+        // then its announces do not reach us.
         if self.table.get(&self.root).is_none()
             && let Err(err) = self.sender.join_peers(vec![self.root]).await
         {
@@ -207,7 +207,7 @@ impl TreeNode {
             && depth >= 2
         {
             // Opportunistic re-parenting: switch only to a candidate that is
-            // strictly closer to the root than our current parent
+            // strictly closer to the root than the current parent
             // (candidate.depth < depth - 1).
             self.try_select_and_connect(depth - 1, None, true).await;
         }
@@ -215,9 +215,9 @@ impl TreeNode {
         self.announce_now().await;
     }
 
-    /// Selects a candidate and connects to it. On a failed dial the candidate
-    /// is dropped from the table (it will re-appear via its next Announce if
-    /// it is actually alive).
+    /// Select a candidate and connect to it. If the dial fails, drop the
+    /// candidate from the table; it comes back with its next Announce if it
+    /// is alive.
     async fn try_select_and_connect(
         &mut self,
         max_depth: u32,
@@ -266,7 +266,7 @@ impl TreeNode {
                 }
                 self.table
                     .upsert(endpoint_id, capacity, depth, parent, Instant::now());
-                // Track our parent's depth so ours stays correct as the tree
+                // Track the parent's depth so ours stays correct as the tree
                 // re-forms above us.
                 if self.parent == Some(endpoint_id) && depth < ORPHAN_DEPTH {
                     let new_depth = depth + 1;
@@ -293,7 +293,7 @@ impl TreeNode {
         }
     }
 
-    /// Broadcasts our current state. Parentless nodes announce
+    /// Broadcast our current state. Parentless nodes announce
     /// [`ORPHAN_DEPTH`] so nobody selects them.
     async fn announce_now(&self) {
         let depth = match self.parent {

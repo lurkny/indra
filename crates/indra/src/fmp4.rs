@@ -1,48 +1,41 @@
-//! Minimal fMP4 (ISOBMFF) writer for H.264+AAC live playback, built by hand
-//! to stay dependency-free. Produces:
+//! Minimal fMP4 (ISOBMFF) writer for H.264+AAC live playback, written by
+//! hand to stay dependency-free.
 //!
-//! - [`init_segment`]: `ftyp` + `moov` (with `mvex` for fragmented playback,
-//!   an `avc1`/`avcC` video trak, and — when audio config exists — an
-//!   `mp4a`/`esds` audio trak).
+//! - [`init_segment`]: `ftyp` + `moov` (`mvex` for fragmented playback, an
+//!   `avc1`/`avcC` video trak, and an `mp4a`/`esds` audio trak if audio
+//!   config exists).
 //! - [`media_segment`]: `styp` + `moof` (`mfhd` + one `traf` per track) +
-//!   `mdat`. mdat layout: audio samples first, then video samples
-//!   (documented here; each traf's `data_offset` points at its track's
-//!   first sample).
+//!   `mdat`. mdat layout: audio samples first, then video samples. Each
+//!   traf's `data_offset` points at its track's first sample.
 //!
-//! Assumes no B-frames (DTS == PTS, e.g. `x264 -bf 0` / zerolatency-style
-//! streams), so no composition-time offsets are signalled.
+//! Assumes no B-frames (DTS == PTS, e.g. `x264 -bf 0`), so no
+//! composition-time offsets.
 
 use bytes::Bytes;
 
-use crate::annexb::find_nals;
+use crate::annexb::nal_ranges;
 
-/// Movie/media timescale used for `mdhd` and the `tfdt`/`trun` timestamps.
-/// Audio sample durations are expressed in it too (e.g. 1024 samples at
-/// 48 kHz → 1920 ticks).
+/// Timescale for `mdhd` and the `tfdt`/`trun` timestamps. Audio durations
+/// use it too (1024 samples at 48 kHz = 1920 ticks).
 pub const TIMESCALE: u32 = 90000;
 
-/// Track id of the video trak.
 pub const VIDEO_TRACK_ID: u32 = 1;
-/// Track id of the audio trak.
 pub const AUDIO_TRACK_ID: u32 = 2;
 
 const NAL_AUD: u8 = 9;
+const NAL_SLICE_IDR: u8 = 5;
 
-/// Audio trak configuration for the init segment.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioTrackInfo<'a> {
-    /// AAC AudioSpecificConfig (goes into the esds DecoderSpecificInfo).
+    /// AAC AudioSpecificConfig; goes into the esds DecoderSpecificInfo.
     pub asc: &'a [u8],
-    /// Sample rate in Hz.
     pub sample_rate: u32,
-    /// Channel count.
     pub channels: u8,
 }
 
-/// One track's samples for a media segment.
 #[derive(Debug)]
 pub struct TrackSamples<'a> {
-    /// Track id (1 = video, 2 = audio).
+    /// 1 = video, 2 = audio.
     pub track_id: u32,
     /// DTS of the first sample, in [`TIMESCALE`] units.
     pub base_dts: u64,
@@ -50,25 +43,28 @@ pub struct TrackSamples<'a> {
     pub samples: &'a [(u32, Bytes)],
 }
 
-/// Converts an Annex B access unit to AVCC: strips start codes, prefixes
-/// each NAL with a 4-byte big-endian length, and drops access-unit
-/// delimiters. Returns the number of bytes appended to `out`.
-pub fn annexb_to_avcc(au: &[u8], out: &mut Vec<u8>) -> usize {
+/// Converts an Annex B AU to AVCC: strips start codes, prefixes each NAL
+/// with a 4-byte big-endian length, and drops AUDs. Returns the bytes
+/// appended to `out` and whether the AU contains an IDR slice, both from
+/// a single scan.
+pub fn annexb_to_avcc(au: &[u8], out: &mut Vec<u8>) -> (usize, bool) {
     let start = out.len();
-    for (_, nal) in find_nals(au) {
+    let mut is_idr = false;
+    for (_, nal) in nal_ranges(au) {
         let Some(&header) = au.get(nal.start) else {
             continue;
         };
-        if header & 0x1F == NAL_AUD {
-            continue;
+        match header & 0x1F {
+            NAL_AUD => continue,
+            NAL_SLICE_IDR => is_idr = true,
+            _ => {}
         }
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(&au[nal]);
     }
-    out.len() - start
+    (out.len() - start, is_idr)
 }
 
-/// Builds the fMP4 init segment, with an audio trak when `audio` is `Some`.
 pub fn init_segment(
     sps: &[u8],
     pps: &[u8],
@@ -82,8 +78,6 @@ pub fn init_segment(
     Bytes::from(out)
 }
 
-/// Builds one fMP4 media segment with a video traf and, when `audio` is
-/// `Some`, an audio traf.
 pub fn media_segment(
     sequence_number: u32,
     video: TrackSamples,
@@ -345,7 +339,7 @@ fn mp4a(info: AudioTrackInfo) -> Vec<u8> {
     out
 }
 
-/// ESDescriptor for MPEG-4 AAC with the given AudioSpecificConfig.
+/// ESDescriptor for MPEG-4 AAC carrying the AudioSpecificConfig.
 fn esds(asc: &[u8]) -> Vec<u8> {
     let dec_specific = descriptor(0x05, asc);
     let mut dec_config_body = vec![
@@ -441,7 +435,6 @@ mod tests {
     const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
     const ASC: &[u8] = &[0x11, 0x90]; // AAC LC, 48 kHz, stereo
 
-    /// Walks top-level boxes, returning (name, body-range) pairs.
     fn top_level_boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
         let mut out = Vec::new();
         let mut pos = 0;
@@ -485,9 +478,10 @@ mod tests {
         au.extend([0, 0, 0, 1, 0x65, 0xAA, 0xBB]); // IDR slice
         au.extend([0, 0, 1, 0x41, 0xCC]); // non-IDR slice, 3-byte start code
         let mut out = Vec::new();
-        let len = annexb_to_avcc(&au, &mut out);
+        let (len, is_idr) = annexb_to_avcc(&au, &mut out);
         // 4+3 for the IDR, 4+2 for the slice; AUD dropped.
         assert_eq!(len, 4 + 3 + 4 + 2);
+        assert!(is_idr);
         assert_eq!(
             out,
             vec![0, 0, 0, 3, 0x65, 0xAA, 0xBB, 0, 0, 0, 2, 0x41, 0xCC]
