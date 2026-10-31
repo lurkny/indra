@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "indra"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "indra-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "iroh-base",
