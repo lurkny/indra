@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,7 +25,10 @@ use iroh_gossip::api::GossipSender;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{info, warn};
 
-use crate::data_plane::{Distributor, PayloadCheck, run_upstream};
+use crate::{
+    data_plane::{Distributor, run_upstream},
+    web::LiveState,
+};
 
 /// How often nodes announce themselves and re-evaluate their parent.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
@@ -94,9 +97,8 @@ pub struct TreeNode {
     /// Last known depth. Announced as [`ORPHAN_DEPTH`] while parentless.
     depth: Option<u32>,
     upstream: Option<JoinHandle<()>>,
-    /// Payload-verification mode shared with every upstream task. The gossip
-    /// pump sets it from `StreamMeta`.
-    check: Arc<Mutex<PayloadCheck>>,
+    /// Local playback state initialized by the subscription handshake.
+    live: Arc<LiveState>,
     heartbeat_nonce: HeartbeatNonce,
 }
 
@@ -108,7 +110,7 @@ impl TreeNode {
         root: EndpointId,
         initial_addr: EndpointAddr,
         pinned: Option<EndpointAddr>,
-        check: Arc<Mutex<PayloadCheck>>,
+        live: Arc<LiveState>,
     ) -> Self {
         let self_id = endpoint.id();
         let heartbeat_nonce = HeartbeatNonce::new(&self_id);
@@ -124,7 +126,7 @@ impl TreeNode {
             parent: None,
             depth: None,
             upstream: None,
-            check,
+            live,
             heartbeat_nonce,
         }
     }
@@ -181,21 +183,18 @@ impl TreeNode {
 
     fn spawn_upstream(&mut self, conn: Connection) {
         let distributor = self.distributor.clone();
-        let check = self.check.clone();
+        let live = self.live.clone();
         let subscribe = Subscribe {
             root: self.root,
             epoch: 0,
         };
         self.upstream = Some(tokio::spawn(async move {
-            if let Err(err) = run_upstream(conn, subscribe, distributor, check).await {
+            if let Err(err) = run_upstream(conn, subscribe, distributor, live).await {
                 warn!("upstream ended with error: {err:#}");
             }
         }));
     }
 
-    /// The upstream task ended, so the parent is gone. Broadcast a
-    /// `ParentDown` hint and heal now. If pinned, reconnect on the next tick
-    /// instead.
     async fn on_upstream_ended(&mut self) {
         let Some(lost) = self.parent.take() else {
             return;
@@ -209,7 +208,7 @@ impl TreeNode {
         .await;
         self.announce_now().await;
         if self.pinned.is_none() {
-            // Healing: skip candidates at or below our last known depth.
+            //skip candidates at or below our last known depth.
             let max_depth = self.depth.unwrap_or(ORPHAN_DEPTH);
             self.try_select_and_connect(max_depth, grandparent, false)
                 .await;
@@ -275,6 +274,7 @@ impl TreeNode {
             Ok(conn) => {
                 if let Some(old) = self.upstream.take() {
                     old.abort();
+                    let _ = old.await;
                 }
                 self.parent = Some(candidate_id);
                 self.depth = candidate_depth.map(|d| d + 1);
@@ -312,13 +312,6 @@ impl TreeNode {
                         self.depth = Some(new_depth);
                     }
                 }
-            }
-            ControlMessage::StreamMeta {
-                root,
-                epoch,
-                header,
-            } => {
-                info!(%root, epoch, header_len = header.len(), "stream meta");
             }
             ControlMessage::ParentDown {
                 endpoint_id,

@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use indra_core::stream::{Codec, Frame, StreamHeader};
 use tracing::info;
 
-use crate::source::{FrameSource, now_ms};
+use crate::source::FrameSource;
 
 // NAL unit types (H.264 §7.4.1).
 const NAL_SLICE_NON_IDR: u8 = 1;
@@ -34,62 +34,35 @@ pub struct ParsedStream {
 }
 
 pub fn parse_annexb(data: &[u8]) -> ParsedStream {
+    let mut splitter = AuSplitter::new();
+    let mut offset = find_start_code(data, 0).map_or(0, |(offset, _)| offset);
     let mut aus = Vec::new();
+    for chunk in data.chunks(64 * 1024) {
+        for frame in splitter.feed(chunk) {
+            aus.push(offset..offset + frame.len());
+            offset += frame.len();
+        }
+    }
+    for frame in splitter.finish() {
+        aus.push(offset..offset + frame.len());
+        offset += frame.len();
+    }
+    if splitter.overflowed {
+        aus.clear();
+    }
     let mut sps = Vec::new();
     let mut pps = Vec::new();
-
-    let mut cur_start: Option<usize> = None;
-    let mut tail_start: Option<usize> = None;
-    let mut has_slices = false;
-
-    for (sc_off, nal) in nal_ranges(data) {
-        let Some(&header) = data.get(nal.start) else {
-            continue;
-        };
-        let nal_data = &data[nal];
-        let nal_type = header & 0x1F;
-
-        if nal_type == NAL_SPS && sps.is_empty() {
-            sps = nal_data.to_vec();
+    for (_, range) in nal_ranges(data) {
+        let nal = &data[range];
+        match nal.first().map(|header| header & 31) {
+            Some(NAL_SPS) if sps.is_empty() => sps = nal.to_vec(),
+            Some(NAL_PPS) if pps.is_empty() => pps = nal.to_vec(),
+            _ => {}
         }
-        if nal_type == NAL_PPS && pps.is_empty() {
-            pps = nal_data.to_vec();
-        }
-
-        let starts_new = match nal_type {
-            NAL_AUD => true,
-            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => first_mb_in_slice(nal_data) == Some(0),
-            _ => false,
-        };
-
-        if nal_type == NAL_AUD || nal_type == NAL_SLICE_IDR || nal_type == NAL_SLICE_NON_IDR {
-            if starts_new && has_slices {
-                // Trailing non-VCL NALs belong to the next AU, not this one.
-                let cut = tail_start.unwrap_or(sc_off);
-                aus.push(cur_start.unwrap()..cut);
-                cur_start = Some(tail_start.unwrap_or(sc_off));
-                tail_start = None;
-                has_slices = false;
-            }
-            if cur_start.is_none() {
-                cur_start = Some(sc_off);
-            }
-            if nal_type != NAL_AUD {
-                has_slices = true;
-            }
-        } else {
-            // Non-VCL NAL (SPS/PPS/SEI/...): prefix of the surrounding AU.
-            if cur_start.is_none() {
-                cur_start = Some(sc_off);
-            } else if has_slices && tail_start.is_none() {
-                tail_start = Some(sc_off);
-            }
+        if !sps.is_empty() && !pps.is_empty() {
+            break;
         }
     }
-    if has_slices {
-        aus.push(cur_start.unwrap()..tail_start.unwrap_or(data.len()));
-    }
-
     ParsedStream { aus, sps, pps }
 }
 
@@ -137,8 +110,6 @@ pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
 /// Feed byte chunks with [`AuSplitter::feed`]. A complete AU is emitted when
 /// the next AU's boundary start code becomes visible. Boundary rules match
 /// [`parse_annexb`]. Start codes split across chunk boundaries are handled.
-/// SPS/PPS are captured as they pass by; see
-/// [`AuSplitter::take_codec_change`].
 #[derive(Debug, Default)]
 pub struct AuSplitter {
     /// Unprocessed bytes (current AU in progress + scanning tail).
@@ -149,13 +120,10 @@ pub struct AuSplitter {
     /// processed start codes, so codes are never classified twice and split
     /// codes are re-found when complete.
     scan_from: usize,
-    /// Start of the last fully processed start code (offset + length).
-    last_sc: Option<(usize, usize)>,
     /// Whether the current AU contains a slice (i.e. is a real AU).
     has_slices: bool,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
-    codec_changed: bool,
+    tail_start: Option<usize>,
+    overflowed: bool,
 }
 
 impl AuSplitter {
@@ -166,6 +134,12 @@ impl AuSplitter {
     /// Feeds one chunk of the stream. Returns the AUs it completes (usually
     /// zero or one; large chunks can complete several).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        if self.buf.len().saturating_add(chunk.len()) > indra_core::stream::MAX_FRAME_LEN as usize {
+            tracing::warn!("discarding oversized incomplete Annex B input");
+            *self = Self::default();
+            self.overflowed = true;
+            return Vec::new();
+        }
         self.buf.extend_from_slice(chunk);
         let mut emitted_ranges = Vec::new();
 
@@ -188,37 +162,22 @@ impl AuSplitter {
                 _ => false,
             };
 
-            // The previous NAL is now known to be complete; capture SPS/PPS.
-            if let Some((prev_off, prev_len)) = self.last_sc {
-                let prev = &self.buf[prev_off + prev_len..sc_off];
-                if let Some(&prev_header) = prev.first() {
-                    match prev_header & 0x1F {
-                        NAL_SPS if self.sps.as_deref() != Some(prev) => {
-                            self.sps = Some(prev.to_vec());
-                            self.codec_changed = true;
-                        }
-                        NAL_PPS if self.pps.as_deref() != Some(prev) => {
-                            self.pps = Some(prev.to_vec());
-                            self.codec_changed = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
             match self.au_start {
                 None => self.au_start = Some(sc_off),
                 Some(au_start) if starts_new && self.has_slices => {
-                    emitted_ranges.push(au_start..sc_off);
-                    self.au_start = Some(sc_off);
+                    let cut = self.tail_start.take().unwrap_or(sc_off);
+                    emitted_ranges.push(au_start..cut);
+                    self.au_start = Some(cut);
                     self.has_slices = false;
                 }
                 _ => {}
             }
             if nal_type == NAL_SLICE_IDR || nal_type == NAL_SLICE_NON_IDR {
                 self.has_slices = true;
+                self.tail_start = None;
+            } else if nal_type != NAL_AUD && self.has_slices && self.tail_start.is_none() {
+                self.tail_start = Some(sc_off);
             }
-            self.last_sc = Some((sc_off, sc_len));
             self.scan_from = sc_off + sc_len;
         }
 
@@ -231,13 +190,12 @@ impl AuSplitter {
             emitted.push(au.slice(range.start - consumed..));
             consumed = range.end;
         }
+        self.tail_start = self.tail_start.map(|start| start - consumed);
         self.scan_from -= consumed;
-        self.last_sc = self.last_sc.map(|(off, len)| (off - consumed, len));
         self.au_start = self.au_start.map(|start| start - consumed);
         if let Some(au_start) = self.au_start.filter(|s| *s > 0) {
             self.buf.advance(au_start);
             self.scan_from -= au_start;
-            self.last_sc = self.last_sc.map(|(off, len)| (off - au_start, len));
             self.au_start = Some(0);
         }
         emitted
@@ -250,57 +208,13 @@ impl AuSplitter {
         if self.has_slices
             && let Some(au_start) = self.au_start
         {
-            // Capture a trailing SPS/PPS NAL before flushing.
-            if let Some((prev_off, prev_len)) = self.last_sc {
-                let prev = &self.buf[prev_off + prev_len..];
-                if let Some(&header) = prev.first() {
-                    match header & 0x1F {
-                        NAL_SPS if self.sps.as_deref() != Some(prev) => {
-                            self.sps = Some(prev.to_vec());
-                            self.codec_changed = true;
-                        }
-                        NAL_PPS if self.pps.as_deref() != Some(prev) => {
-                            self.pps = Some(prev.to_vec());
-                            self.codec_changed = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let tail = self.buf.split_off(au_start).freeze();
+            let end = self.tail_start.unwrap_or(self.buf.len());
+            let tail = self.buf.split_to(end).freeze().slice(au_start..);
             info!(bytes = tail.len(), "flushing final AU at source EOF");
             emitted.push(tail);
         }
         emitted
     }
-
-    /// Returns the current SPS/PPS once both are known, at most once per
-    /// change. A mid-stream change (e.g. a resolution switch) is reported
-    /// again. `None` until then.
-    pub fn take_codec_change(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if self.codec_changed
-            && let (Some(sps), Some(pps)) = (&self.sps, &self.pps)
-        {
-            self.codec_changed = false;
-            return Some((sps.clone(), pps.clone()));
-        }
-        None
-    }
-}
-
-/// Strips emulation-prevention bytes (`00 00 03` → `00 00`).
-fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ebsp.len());
-    let mut zeros = 0;
-    for &b in ebsp {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
 }
 
 /// Bit reader that skips emulation-prevention bytes (`00 00 03` → `00 00`)
@@ -362,53 +276,19 @@ impl<'a> EbspBitReader<'a> {
                 return None;
             }
         }
-        let suffix = self.read_bits(leading_zeros).unwrap_or(0);
+        let suffix = self.read_bits(leading_zeros)?;
         Some((1u32 << leading_zeros) - 1 + suffix)
     }
 }
 
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, bit_pos: 0 }
-    }
-
-    fn read_bit(&mut self) -> Option<u32> {
-        let byte = *self.bytes.get(self.bit_pos / 8)?;
-        let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
-        self.bit_pos += 1;
-        Some(u32::from(bit))
-    }
-
-    fn read_bits(&mut self, n: usize) -> Option<u32> {
-        let mut value = 0;
-        for _ in 0..n {
-            value = (value << 1) | self.read_bit()?;
-        }
-        Some(value)
-    }
-
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut leading_zeros = 0;
-        while self.read_bit()? == 0 {
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return None;
-            }
-        }
-        let suffix = self.read_bits(leading_zeros).unwrap_or(0);
-        Some((1u32 << leading_zeros) - 1 + suffix)
-    }
-
+impl EbspBitReader<'_> {
     fn read_se(&mut self) -> Option<i32> {
-        let k = self.read_ue()? as i32;
-        Some(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 })
+        let k = i64::from(self.read_ue()?);
+        i32::try_from(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 }).ok()
     }
 }
+
+type BitReader<'a> = EbspBitReader<'a>;
 
 /// Returns `profile_idc` from an SPS NAL. `sps` starts at the NAL header
 /// byte.
@@ -440,8 +320,7 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     if sps.first()? & 0x1F != NAL_SPS {
         return None;
     }
-    let rbsp = ebsp_to_rbsp(&sps[1..]);
-    let mut r = BitReader::new(&rbsp);
+    let mut r = BitReader::new(&sps[1..]);
 
     let profile_idc = r.read_bits(8)? as u8;
     r.read_bits(8)?; // constraint flags
@@ -454,6 +333,9 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
         chroma_format_idc = r.read_ue()?;
+        if chroma_format_idc > 3 {
+            return None;
+        }
         if chroma_format_idc == 3 {
             r.read_bit()?; // separate_colour_plane_flag
         }
@@ -466,8 +348,15 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
             for i in 0..count {
                 if r.read_bit()? == 1 {
                     let size = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i64;
+                    let mut next_scale = 8i64;
                     for _ in 0..size {
-                        r.read_se()?; // delta_scale
+                        if next_scale != 0 {
+                            next_scale = (last_scale + i64::from(r.read_se()?)).rem_euclid(256);
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
                     }
                 }
             }
@@ -494,8 +383,8 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     r.read_ue()?; // max_num_ref_frames
     r.read_bit()?; // gaps_in_frame_num_value_allowed_flag
 
-    let width_mbs = r.read_ue()? + 1;
-    let height_map_units = r.read_ue()? + 1;
+    let width_mbs = r.read_ue()?.checked_add(1)?;
+    let height_map_units = r.read_ue()?.checked_add(1)?;
     let frame_mbs_only = r.read_bit()?;
     if frame_mbs_only == 0 {
         r.read_bit()?; // mb_adaptive_frame_field_flag
@@ -520,8 +409,13 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     let crop_unit_x = sub_width_c;
     let crop_unit_y = sub_height_c * frame_height_factor;
 
-    let width = width_mbs * 16 - (crop[0] + crop[1]) * crop_unit_x;
-    let height = height_map_units * 16 * frame_height_factor - (crop[2] + crop[3]) * crop_unit_y;
+    let width = width_mbs
+        .checked_mul(16)?
+        .checked_sub(crop[0].checked_add(crop[1])?.checked_mul(crop_unit_x)?)?;
+    let height = height_map_units
+        .checked_mul(16)?
+        .checked_mul(frame_height_factor)?
+        .checked_sub(crop[2].checked_add(crop[3])?.checked_mul(crop_unit_y)?)?;
     Some((width, height))
 }
 
@@ -541,6 +435,12 @@ impl AnnexBSource {
     /// Reads and parses `path`. Errors if the file has no access units or
     /// no SPS/PPS (watchers could not configure a decoder).
     pub fn open(path: &Path, fps: u32) -> io::Result<Self> {
+        if !(1..=240).contains(&fps) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fps must be between 1 and 240",
+            ));
+        }
         let data = Bytes::from(std::fs::read(path)?);
         let parsed = parse_annexb(&data);
         if parsed.aus.is_empty() {
@@ -566,7 +466,7 @@ impl AnnexBSource {
         })
     }
 
-    /// Codec config for the `StreamMeta` broadcast.
+    /// Codec configuration for the subscription handshake.
     pub fn stream_header(&self) -> StreamHeader {
         StreamHeader {
             codec: Codec::H264,
@@ -590,7 +490,7 @@ impl FrameSource for AnnexBSource {
         self.seq += 1;
         Frame {
             seq,
-            timestamp_ms: now_ms(),
+            timestamp_ms: seq * 1000 / u64::from(self.fps),
             stream: indra_core::stream::Stream::Video,
             // Slice of the file buffer: zero-copy per frame.
             payload: self.data.slice(range),
@@ -654,12 +554,25 @@ mod tests {
     }
 
     #[test]
-    fn epb_stripping() {
-        assert_eq!(
-            ebsp_to_rbsp(&[0x00, 0x00, 0x03, 0x00, 0x01]),
-            vec![0x00, 0x00, 0x00, 0x01]
-        );
-        assert_eq!(ebsp_to_rbsp(&[0x41, 0x9a]), vec![0x41, 0x9a]);
+    fn bit_reader_skips_emulation_prevention_bytes() {
+        let mut reader = BitReader::new(&[0, 0, 3, 0, 1]);
+        for expected in [0, 0, 0, 1] {
+            assert_eq!(reader.read_bits(8), Some(expected));
+        }
+        assert_eq!(reader.read_bit(), None);
+    }
+
+    #[test]
+    fn file_initialization_uses_first_parameter_sets() {
+        let mut stream = nal(NAL_SPS, &[0xaa]);
+        stream.extend(nal(NAL_PPS, &[0xbb]));
+        stream.extend(slice(0, true));
+        stream.extend(nal(NAL_SPS, &[0xcc]));
+        stream.extend(nal(NAL_PPS, &[0xdd]));
+        stream.extend(slice(0, true));
+        let parsed = parse_annexb(&stream);
+        assert_eq!(parsed.sps, [NAL_SPS, 0xaa]);
+        assert_eq!(parsed.pps, [NAL_PPS, 0xbb]);
     }
 
     #[test]
@@ -681,11 +594,6 @@ mod tests {
         expected.extend(&pps);
         expected.extend(&frame1);
         assert_eq!(&emitted[0][..], &expected[..]);
-        // SPS/PPS were captured along the way.
-        let (sps, pps) = splitter.take_codec_change().unwrap();
-        assert_eq!(sps[0], NAL_SPS);
-        assert_eq!(pps[0], NAL_PPS);
-        assert!(splitter.take_codec_change().is_none());
     }
 
     #[test]
@@ -735,7 +643,6 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(&emitted[0][..], &stream[..]);
         // Trailing SPS/PPS are captured at finish time too.
-        assert!(splitter.take_codec_change().is_some());
     }
 
     #[test]
@@ -860,5 +767,28 @@ mod tests {
         assert_eq!(f0.payload.len(), parse_annexb(&stream).aus[0].len());
 
         std::fs::remove_file(&dir).ok();
+    }
+    #[test]
+    fn review_truncated_golomb_is_rejected() {
+        assert_eq!(BitReader::new(&[0x01]).read_ue(), None);
+        assert_eq!(EbspBitReader::new(&[0x01]).read_ue(), None);
+    }
+    #[test]
+    fn review_live_and_file_splitters_agree() {
+        let mut stream = slice(0, false);
+        stream.extend(nal(NAL_SPS, &[0xAA]));
+        stream.extend(slice(0, true));
+        let expected = parse_annexb(&stream)
+            .aus
+            .into_iter()
+            .map(|r| stream[r].to_vec())
+            .collect::<Vec<_>>();
+        let mut splitter = AuSplitter::new();
+        let mut actual = splitter.feed(&stream);
+        actual.extend(splitter.finish());
+        assert_eq!(
+            actual.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            expected
+        );
     }
 }

@@ -1,0 +1,308 @@
+//! Incremental live ingest shared by chunk reads and EOF handling.
+
+use anyhow::Result;
+use bytes::Bytes;
+use indra_core::stream::{AudioConfig, Codec, Frame, Stream, StreamHeader};
+
+use crate::{annexb, data_plane::Distributor, ts};
+
+pub enum Format {
+    AnnexB,
+    TransportStream,
+}
+
+pub struct Ingest {
+    video: Video,
+    transport: Option<Transport>,
+}
+
+struct Video {
+    splitter: annexb::AuSplitter,
+    fps: u32,
+    seq: u64,
+    pts: Option<u64>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    audio: Option<AudioConfig>,
+}
+
+#[derive(Default)]
+struct Transport {
+    demux: ts::TsDemuxer,
+    audio: ts::AdtsSplitter,
+    audio_seq: u64,
+    audio_origin: Option<u64>,
+    audio_samples: u64,
+    latest_pts: Option<u64>,
+}
+
+impl Ingest {
+    pub fn new(format: Format, fps: u32) -> Self {
+        Self {
+            video: Video {
+                splitter: annexb::AuSplitter::new(),
+                fps,
+                seq: 0,
+                pts: None,
+                sps: Vec::new(),
+                pps: Vec::new(),
+                audio: None,
+            },
+            transport: match format {
+                Format::AnnexB => None,
+                Format::TransportStream => Some(Transport::default()),
+            },
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], distributor: &Distributor) -> Result<()> {
+        if let Some(transport) = &mut self.transport {
+            for pes in transport.demux.feed(bytes) {
+                transport.pes(pes, &mut self.video, distributor)?;
+            }
+        } else {
+            self.video.feed(bytes, None, distributor)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, distributor: &Distributor) -> Result<()> {
+        if let Some(transport) = &mut self.transport {
+            for pes in transport.demux.finish() {
+                transport.pes(pes, &mut self.video, distributor)?;
+            }
+        }
+        for au in self.video.splitter.finish() {
+            self.video.publish(au, self.video.pts, distributor)?;
+        }
+        Ok(())
+    }
+}
+
+impl Video {
+    fn configure(&self, distributor: &Distributor) -> Result<()> {
+        if !self.sps.is_empty() && !self.pps.is_empty() {
+            distributor.set_header(Some(StreamHeader {
+                codec: Codec::H264,
+                sps: self.sps.clone(),
+                pps: self.pps.clone(),
+                fps: self.fps,
+                audio: self.audio.clone(),
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, bytes: &[u8], pts: Option<u64>, distributor: &Distributor) -> Result<()> {
+        let previous = self.pts;
+        self.pts = pts;
+        for (index, au) in self.splitter.feed(bytes).into_iter().enumerate() {
+            // An AU completes at the following AU's boundary. For the usual
+            // one-AU-per-PES input, it belongs to the preceding PES timestamp.
+            let timestamp = if index == 0 {
+                previous.or(pts)
+            } else {
+                pts.map(|pts| pts + (index as u64 - 1) * 90_000 / u64::from(self.fps))
+            };
+            self.publish(au, timestamp, distributor)?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, au: Bytes, pts: Option<u64>, distributor: &Distributor) -> Result<()> {
+        let mut changed = false;
+        for (_, range) in annexb::nal_ranges(&au) {
+            let nal = &au[range];
+            let Some(header) = nal.first() else {
+                continue;
+            };
+            let slot = match header & 31 {
+                7 => &mut self.sps,
+                8 => &mut self.pps,
+                _ => continue,
+            };
+            if slot.as_slice() != nal {
+                *slot = nal.to_vec();
+                changed = true;
+            }
+        }
+        if changed {
+            self.configure(distributor)?;
+        }
+        distributor.publish(&Frame {
+            seq: self.seq,
+            timestamp_ms: pts.map_or_else(|| self.seq * 1000 / u64::from(self.fps), |pts| pts / 90),
+            stream: Stream::Video,
+            payload: au,
+        });
+        self.seq += 1;
+        Ok(())
+    }
+}
+
+impl Transport {
+    fn pes(
+        &mut self,
+        pes: ts::PesPayload,
+        video: &mut Video,
+        distributor: &Distributor,
+    ) -> Result<()> {
+        let pts = pes.pts_90k.map(|pts| self.unwrap_pts(pts));
+        match pes.stream {
+            ts::PesStream::Video => video.feed(&pes.data, pts, distributor)?,
+            ts::PesStream::Audio => {
+                if !self.audio.has_pending_frame()
+                    && let Some(pts) = pts
+                {
+                    self.audio_origin = Some(pts);
+                    self.audio_samples = 0;
+                }
+                let frames = self.audio.feed(&pes.data);
+                if let Some(config) = self.audio.take_codec_change() {
+                    video.audio = Some(config);
+                    video.configure(distributor)?;
+                }
+                let Some(config) = &video.audio else {
+                    return Ok(());
+                };
+                for payload in frames {
+                    let timestamp_ms = self.audio_origin.unwrap_or(0) / 90
+                        + self.audio_samples * 1000 / u64::from(config.sample_rate);
+                    distributor.publish(&Frame {
+                        seq: self.audio_seq,
+                        timestamp_ms,
+                        stream: Stream::Audio,
+                        payload,
+                    });
+                    self.audio_seq += 1;
+                    self.audio_samples += 1024;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Choose the nearest 33-bit PTS epoch, preserving interleaved A/V offsets.
+    fn unwrap_pts(&mut self, pts: u64) -> u64 {
+        const WRAP: u64 = 1 << 33;
+        let mut unwrapped = self
+            .latest_pts
+            .map_or(pts, |last| (last & !(WRAP - 1)) | pts);
+        if let Some(last) = self.latest_pts {
+            if unwrapped + WRAP / 2 < last {
+                unwrapped += WRAP;
+            } else if unwrapped > last + WRAP / 2 && unwrapped >= WRAP {
+                unwrapped -= WRAP;
+            }
+        }
+        self.latest_pts = Some(
+            self.latest_pts
+                .map_or(unwrapped, |last| last.max(unwrapped)),
+        );
+        unwrapped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_input() -> Vec<u8> {
+        let sps = [
+            0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03,
+            0x00, 0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
+        ];
+        let pps = [0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
+        let mut bytes = Vec::new();
+        for nal in [
+            &sps[..],
+            &pps[..],
+            &[0x65, 0x80],
+            &[0x41, 0x80],
+            &[0x41, 0x80],
+        ] {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        bytes
+    }
+
+    #[test]
+    fn raw_ingest_configures_before_frames_and_flushes_eof() {
+        let root = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let distributor = Distributor::new(root, 1);
+        let mut frames = distributor.subscribe();
+        let mut ingest = Ingest::new(Format::AnnexB, 30);
+        for chunk in video_input().chunks(7) {
+            ingest.feed(chunk, &distributor).unwrap();
+        }
+        ingest.finish(&distributor).unwrap();
+        let mut epoch = None;
+        for seq in 0..3 {
+            let (current_epoch, wire) = frames.try_recv().unwrap();
+            assert_eq!(*epoch.get_or_insert(current_epoch), current_epoch);
+            let frame = Frame::decode(wire).unwrap();
+            assert_eq!(frame.seq, seq);
+            assert_eq!(frame.timestamp_ms, seq * 1000 / 30);
+        }
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn final_video_pes_uses_its_own_timestamp() {
+        let root = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let distributor = Distributor::new(root, 1);
+        let mut frames = distributor.subscribe();
+        let mut ingest = Ingest::new(Format::TransportStream, 30);
+        let transport = ingest.transport.as_mut().unwrap();
+        // First PES holds one AU and its codec headers. The following PES
+        // causes that AU to complete; EOF flushes the second AU.
+        let mut first = video_input();
+        first.truncate(first.len() - 12);
+        transport
+            .pes(
+                ts::PesPayload {
+                    stream: ts::PesStream::Video,
+                    pts_90k: Some(90_000),
+                    data: Bytes::from(first),
+                },
+                &mut ingest.video,
+                &distributor,
+            )
+            .unwrap();
+        transport
+            .pes(
+                ts::PesPayload {
+                    stream: ts::PesStream::Video,
+                    pts_90k: Some(93_000),
+                    data: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x80]),
+                },
+                &mut ingest.video,
+                &distributor,
+            )
+            .unwrap();
+        ingest.finish(&distributor).unwrap();
+        assert_eq!(
+            Frame::decode(frames.try_recv().unwrap().1)
+                .unwrap()
+                .timestamp_ms,
+            1000
+        );
+        assert_eq!(
+            Frame::decode(frames.try_recv().unwrap().1)
+                .unwrap()
+                .timestamp_ms,
+            1033
+        );
+    }
+
+    #[test]
+    fn pts_wrap_preserves_av_offset() {
+        let mut transport = Transport::default();
+        let wrap = 1 << 33;
+        assert_eq!(transport.unwrap_pts(wrap - 100), wrap - 100);
+        assert_eq!(transport.unwrap_pts(20), wrap + 20);
+        assert_eq!(transport.unwrap_pts(wrap - 10), wrap - 10);
+        assert_eq!(transport.unwrap_pts(50), wrap + 50);
+    }
+}

@@ -10,7 +10,8 @@
 //! [`AuSplitter`]: crate::annexb::AuSplitter
 
 use bytes::{Buf, Bytes, BytesMut};
-use tracing::{info, warn};
+use std::collections::HashMap;
+use tracing::warn;
 
 use indra_core::stream::AudioConfig;
 
@@ -47,6 +48,72 @@ struct PendingPes {
     stream: PesStream,
     pts_90k: Option<u64>,
     data: BytesMut,
+    expected_len: Option<usize>,
+}
+
+impl PendingPes {
+    fn finish(self) -> Option<PesPayload> {
+        if self.expected_len.is_some_and(|len| len != self.data.len()) {
+            return None;
+        }
+        Some(PesPayload {
+            stream: self.stream,
+            pts_90k: self.pts_90k,
+            data: self.data.freeze(),
+        })
+    }
+}
+
+/// Reassembles bounded PSI sections, including pointer-field continuations.
+#[derive(Debug, Default)]
+struct Sections {
+    buf: Vec<u8>,
+}
+
+impl Sections {
+    fn feed(&mut self, start: bool, payload: &[u8]) -> Vec<Vec<u8>> {
+        let mut sections = Vec::new();
+        let payload = if start {
+            let Some((&pointer, rest)) = payload.split_first() else {
+                return sections;
+            };
+            let Some((tail, rest)) = rest.split_at_checked(usize::from(pointer)) else {
+                self.buf.clear();
+                return sections;
+            };
+            if !self.buf.is_empty() {
+                self.append(tail, &mut sections);
+            }
+            self.buf.clear();
+            rest
+        } else {
+            if self.buf.is_empty() {
+                return sections;
+            }
+            payload
+        };
+        self.append(payload, &mut sections);
+        sections
+    }
+
+    fn append(&mut self, payload: &[u8], sections: &mut Vec<Vec<u8>>) {
+        self.buf.extend_from_slice(payload);
+        while self.buf.len() >= 3 {
+            if self.buf[0] == 0xff {
+                self.buf.clear();
+                break;
+            }
+            let size = 3 + section_length(&self.buf).expect("three-byte section header");
+            if !(7..=1024).contains(&size) {
+                self.buf.clear();
+                break;
+            }
+            if self.buf.len() < size {
+                break;
+            }
+            sections.push(self.buf.drain(..size).collect());
+        }
+    }
 }
 
 /// Incremental MPEG-TS demuxer: PAT/PMT PID discovery and PES
@@ -55,33 +122,18 @@ struct PendingPes {
 #[derive(Debug, Default)]
 pub struct TsDemuxer {
     buf: BytesMut,
+    pat_sections: Sections,
+    pmt_sections: Sections,
+    continuity: HashMap<u16, (u8, Vec<u8>)>,
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
     pending_video: Option<PendingPes>,
     pending_audio: Option<PendingPes>,
-    streams_changed: bool,
     resync_logged: bool,
 }
 
 impl TsDemuxer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn video_pid(&self) -> Option<u16> {
-        self.video_pid
-    }
-
-    pub fn audio_pid(&self) -> Option<u16> {
-        self.audio_pid
-    }
-
-    /// Returns true once after the PIDs change; for logging.
-    pub fn take_streams_changed(&mut self) -> bool {
-        std::mem::take(&mut self.streams_changed)
-    }
-
     /// Feed one chunk; returns the PES payloads it completes. A PES
     /// completes only when the next PES starts, or at [`Self::finish`].
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<PesPayload> {
@@ -120,11 +172,7 @@ impl TsDemuxer {
         [self.pending_video.take(), self.pending_audio.take()]
             .into_iter()
             .flatten()
-            .map(|p| PesPayload {
-                stream: p.stream,
-                pts_90k: p.pts_90k,
-                data: p.data.freeze(),
-            })
+            .filter_map(PendingPes::finish)
             .collect()
     }
 
@@ -141,21 +189,52 @@ impl TsDemuxer {
             // Adaptation field present: length byte + that many bytes.
             idx += 1 + usize::from(packet[4]);
             if afc == 2 {
+                if idx <= TS_PACKET_LEN && packet[4] > 0 && packet[5] & 0x80 != 0 {
+                    self.reset_pid(pid);
+                    self.continuity.remove(&pid);
+                }
                 return; // adaptation only, no payload
             }
         }
         if idx > TS_PACKET_LEN {
             return;
         }
+        if pid != 0
+            && Some(pid) != self.pmt_pid
+            && Some(pid) != self.video_pid
+            && Some(pid) != self.audio_pid
+        {
+            return;
+        }
+        let cc = packet[3] & 0x0f;
+        let discontinuity = afc == 3 && packet[4] > 0 && packet[5] & 0x80 != 0;
+        let invalid = packet[1] & 0x80 != 0 || packet[3] & 0xc0 != 0;
+        if let Some((previous, bytes)) = self.continuity.get(&pid) {
+            if !discontinuity && *previous == cc && bytes == packet {
+                return;
+            }
+            if discontinuity || invalid || cc != (previous + 1) % 16 {
+                self.reset_pid(pid);
+            }
+        }
+        if invalid {
+            self.reset_pid(pid);
+            return;
+        }
+        self.continuity.insert(pid, (cc, packet.to_vec()));
         let payload = &packet[idx..];
         if payload.is_empty() {
             return;
         }
 
         if pid == 0 {
-            self.handle_pat(payload);
+            for section in self.pat_sections.feed(pusi, payload) {
+                self.handle_pat(&section);
+            }
         } else if Some(pid) == self.pmt_pid {
-            self.handle_pmt(payload);
+            for section in self.pmt_sections.feed(pusi, payload) {
+                self.handle_pmt(&section);
+            }
         } else if Some(pid) == self.video_pid {
             self.handle_pes(PesStream::Video, pusi, payload, events);
         } else if Some(pid) == self.audio_pid {
@@ -163,11 +242,25 @@ impl TsDemuxer {
         }
     }
 
-    fn handle_pat(&mut self, payload: &[u8]) {
-        // payload starts with pointer_field (PUSI set for PSI).
-        let Some(section) = payload.get(1..) else {
+    fn reset_pid(&mut self, pid: u16) {
+        if pid == 0 {
+            self.pat_sections.buf.clear();
+        }
+        if Some(pid) == self.pmt_pid {
+            self.pmt_sections.buf.clear();
+        }
+        if Some(pid) == self.video_pid {
+            self.pending_video = None;
+        }
+        if Some(pid) == self.audio_pid {
+            self.pending_audio = None;
+        }
+    }
+
+    fn handle_pat(&mut self, section: &[u8]) {
+        if section.first() != Some(&0) {
             return;
-        };
+        }
         // table_id(1) flags+section_length(2) ts_id(2) ver(1) sec(1) last(1)
         let Some(section_len) = section_length(section) else {
             return;
@@ -176,7 +269,7 @@ impl TsDemuxer {
         let Some(entries) = section.get(8..end) else {
             return;
         };
-        for entry in entries.chunks_exact(4) {
+        for entry in entries.as_chunks::<4>().0 {
             let program_number = u16::from_be_bytes([entry[0], entry[1]]);
             if program_number == 0 {
                 continue; // network PID entry
@@ -184,15 +277,21 @@ impl TsDemuxer {
             let pmt_pid = (u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]);
             if self.pmt_pid != Some(pmt_pid) {
                 self.pmt_pid = Some(pmt_pid);
+                self.pmt_sections.buf.clear();
+                self.continuity.retain(|pid, _| *pid == 0);
+                self.video_pid = None;
+                self.audio_pid = None;
+                self.pending_video = None;
+                self.pending_audio = None;
             }
             return; // first program is enough
         }
     }
 
-    fn handle_pmt(&mut self, payload: &[u8]) {
-        let Some(section) = payload.get(1..) else {
+    fn handle_pmt(&mut self, section: &[u8]) {
+        if section.first() != Some(&2) {
             return;
-        };
+        }
         let Some(section_len) = section_length(section) else {
             return;
         };
@@ -205,28 +304,32 @@ impl TsDemuxer {
         let Some(mut rest) = section.get(12 + program_info_len..end) else {
             return;
         };
+        let mut video = None;
+        let mut audio = None;
         while rest.len() >= 5 {
-            let stream_type = rest[0];
             let pid = (u16::from(rest[1] & 0x1F) << 8) | u16::from(rest[2]);
             let es_info_len = (usize::from(rest[3] & 0x0F) << 8) | usize::from(rest[4]);
-            match stream_type {
-                0x1B if self.video_pid != Some(pid) => {
-                    info!(pid, "TS: H.264 video PID discovered");
-                    self.video_pid = Some(pid);
-                    self.streams_changed = true;
-                }
-                0x0F if self.audio_pid != Some(pid) => {
-                    info!(pid, "TS: AAC audio PID discovered");
-                    self.audio_pid = Some(pid);
-                    self.streams_changed = true;
-                }
+            let Some(next) = rest.get(5 + es_info_len..) else {
+                return;
+            };
+            match rest[0] {
+                0x1B if video.is_none() => video = Some(pid),
+                0x0F if audio.is_none() => audio = Some(pid),
                 _ => {}
             }
-            let Some(next) = rest.get(5 + es_info_len..) else {
-                break;
-            };
             rest = next;
         }
+        if video != self.video_pid {
+            self.pending_video = None;
+        }
+        if audio != self.audio_pid {
+            self.pending_audio = None;
+        }
+        self.video_pid = video;
+        self.audio_pid = audio;
+        self.continuity.retain(|pid, _| {
+            *pid == 0 || Some(*pid) == self.pmt_pid || Some(*pid) == video || Some(*pid) == audio
+        });
     }
 
     fn handle_pes(
@@ -245,18 +348,24 @@ impl TsDemuxer {
 
         if !pusi {
             if let Some(pending) = pending_slot {
-                pending.data.extend_from_slice(payload);
+                let payload = &payload[..pending.expected_len.map_or(payload.len(), |len| {
+                    len.saturating_sub(pending.data.len()).min(payload.len())
+                })];
+                if pending.data.len().saturating_add(payload.len())
+                    > indra_core::stream::MAX_FRAME_LEN as usize
+                {
+                    *pending_slot = None;
+                    warn!("discarding oversized PES");
+                } else {
+                    pending.data.extend_from_slice(payload);
+                }
             }
             return;
         }
 
         // New PES starts: flush the one under reassembly for this stream.
-        if let Some(pending) = pending_slot.take() {
-            events.push(PesPayload {
-                stream: pending.stream,
-                pts_90k: pending.pts_90k,
-                data: pending.data.freeze(),
-            });
+        if let Some(pending) = pending_slot.take().and_then(PendingPes::finish) {
+            events.push(pending);
         }
 
         // PES header: 00 00 01 | stream_id | len(2) | flags1 | flags2 | hdr_len
@@ -274,10 +383,21 @@ impl TsDemuxer {
         let Some(data) = payload.get(data_start..) else {
             return;
         };
+        let declared_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
+        let expected_len = if declared_len == 0 {
+            None
+        } else {
+            let Some(len) = declared_len.checked_sub(3 + header_len) else {
+                return;
+            };
+            Some(len)
+        };
+        let data = &data[..expected_len.map_or(data.len(), |len| len.min(data.len()))];
         *pending_slot = Some(PendingPes {
             stream,
             pts_90k,
             data: BytesMut::from(data),
+            expected_len,
         });
     }
 }
@@ -317,10 +437,9 @@ pub struct AdtsSplitter {
 }
 
 impl AdtsSplitter {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn has_pending_frame(&self) -> bool {
+        !self.buf.is_empty()
     }
-
     /// Feed one chunk; returns raw AAC frames with ADTS headers stripped.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         self.buf.extend_from_slice(chunk);
@@ -345,14 +464,23 @@ impl AdtsSplitter {
             let frame_len = (usize::from(self.buf[3] & 0x03) << 11)
                 | (usize::from(self.buf[4]) << 3)
                 | usize::from(self.buf[5] >> 5);
-            if frame_len < 7 {
+            let header_len = if protection_absent == 1 { 7 } else { 9 };
+            if profile != 1
+                || !(2..13).contains(&sfi)
+                || channels == 0
+                || channels > 7
+                || self.buf[6] & 3 != 0
+            {
+                self.buf.advance(1);
+                continue;
+            }
+            if frame_len < header_len {
                 self.buf.advance(1); // bogus length: resync
                 continue;
             }
             if self.buf.len() < frame_len {
                 break; // wait for the rest of the frame
             }
-            let header_len = if protection_absent == 1 { 7 } else { 9 };
             let frame = self.buf.split_to(frame_len).freeze();
             if frame_len > header_len {
                 frames.push(frame.slice(header_len..));
@@ -377,7 +505,7 @@ impl AdtsSplitter {
                 self.config = Some(AudioConfig {
                     asc,
                     sample_rate,
-                    channels,
+                    channels: if channels == 7 { 8 } else { channels },
                 });
                 self.config_changed = true;
             }
@@ -385,8 +513,7 @@ impl AdtsSplitter {
         frames
     }
 
-    /// Returns the audio config once after each change (mirrors
-    /// [`crate::annexb::AuSplitter::take_codec_change`]).
+    /// Returns the audio config once after each change.
     pub fn take_codec_change(&mut self) -> Option<AudioConfig> {
         if self.config_changed {
             self.config_changed = false;
@@ -399,6 +526,60 @@ impl AdtsSplitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psi_sections_span_packets_and_honor_pmt_pointer_fields() {
+        let packet = pmt(0x100, &[(0x1b, 0x101), (0x0f, 0x102)]);
+        let offset = 5 + usize::from(packet[4]);
+        let section = &packet[offset + 1..];
+        let mut first = vec![2, 0xff, 0xff];
+        first.extend_from_slice(&section[..9]);
+        let mut second = ts_packet(0x100, false, &section[9..]);
+        second[3] |= 1;
+        let mut demux = TsDemuxer::default();
+        demux.feed(&pat(0x100));
+        demux.feed(&ts_packet(0x100, true, &first));
+        assert_eq!(demux.video_pid, None);
+        demux.feed(&second);
+        assert_eq!(demux.video_pid, Some(0x101));
+        assert_eq!(demux.audio_pid, Some(0x102));
+    }
+
+    #[test]
+    fn duplicate_packets_are_ignored_and_missing_packets_discard_pes() {
+        let payload = vec![0xab; 500];
+        let packets = packets_for(VIDEO_PID, &pes(0xe0, Some(42), &payload));
+        let mut demux = TsDemuxer::default();
+        demux.feed(&pat_pmt());
+        demux.feed(&packets[..188]);
+        demux.feed(&packets[..188]);
+        demux.feed(&packets[188..]);
+        assert_eq!(demux.finish()[0].data.as_ref(), payload);
+
+        let mut demux = TsDemuxer::default();
+        demux.feed(&pat_pmt());
+        demux.feed(&packets[..188]);
+        demux.feed(&packets[376..]);
+        assert!(demux.finish().is_empty());
+    }
+
+    #[test]
+    fn incomplete_pes_is_not_flushed_at_eof() {
+        let mut demux = TsDemuxer::default();
+        demux.feed(&pat_pmt());
+        let packets = packets_for(VIDEO_PID, &pes(0xe0, Some(42), &[0xab; 500]));
+        demux.feed(&packets[..188]);
+        assert!(demux.finish().is_empty());
+    }
+
+    #[test]
+    fn pmt_changes_remove_old_streams() {
+        let mut demux = TsDemuxer::default();
+        feed_contiguous(&mut demux, &pat_pmt());
+        feed_contiguous(&mut demux, &pmt(PMT_PID, &[(0x1b, 0x110)]));
+        assert_eq!(demux.video_pid, Some(0x110));
+        assert_eq!(demux.audio_pid, None);
+    }
 
     // --- TS crafting helpers -------------------------------------------------
 
@@ -463,8 +644,8 @@ mod tests {
             body.push(0x00);
         }
         body.extend([0; 4]); // CRC
-        let section_len = (body.len() - 3) as u8;
-        body[2] = section_len;
+        let section_len = (body.len() - 4) as u8;
+        body[3] = section_len;
         ts_packet(pmt_pid, true, &body)
     }
 
@@ -498,10 +679,10 @@ mod tests {
     /// Splits a byte stream into TS packets for `pid`, PUSI on the first.
     fn packets_for(pid: u16, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut first = true;
-        for chunk in data.chunks(184) {
-            out.extend(ts_packet(pid, first, chunk));
-            first = false;
+        for (index, chunk) in data.chunks(184).enumerate() {
+            let mut packet = ts_packet(pid, index == 0, chunk);
+            packet[3] |= (index % 16) as u8;
+            out.extend(packet);
         }
         out
     }
@@ -516,15 +697,28 @@ mod tests {
         v
     }
 
+    fn feed_contiguous(demux: &mut TsDemuxer, data: &[u8]) -> Vec<PesPayload> {
+        let mut output = Vec::new();
+        for packet in data.as_chunks::<TS_PACKET_LEN>().0 {
+            let mut packet = packet.to_vec();
+            let pid = (u16::from(packet[1] & 31) << 8) | u16::from(packet[2]);
+            let cc = demux
+                .continuity
+                .get(&pid)
+                .map_or(0, |(cc, _)| (cc + 1) % 16);
+            packet[3] = (packet[3] & 0xf0) | cc;
+            output.extend(demux.feed(&packet));
+        }
+        output
+    }
+
     #[test]
     fn pat_pmt_pid_discovery() {
-        let mut demux = TsDemuxer::new();
+        let mut demux = TsDemuxer::default();
         let events = demux.feed(&pat_pmt());
         assert!(events.is_empty());
-        assert_eq!(demux.video_pid(), Some(VIDEO_PID));
-        assert_eq!(demux.audio_pid(), Some(AUDIO_PID));
-        assert!(demux.take_streams_changed());
-        assert!(!demux.take_streams_changed());
+        assert_eq!(demux.video_pid, Some(VIDEO_PID));
+        assert_eq!(demux.audio_pid, Some(AUDIO_PID));
     }
 
     #[test]
@@ -533,10 +727,10 @@ mod tests {
         let mut stream = pat_pmt();
         stream.extend(packets_for(VIDEO_PID, &pes(0xE0, Some(123_456_789), &data)));
 
-        let mut demux = TsDemuxer::new();
-        assert!(demux.feed(&stream).is_empty()); // emitted on NEXT PES start
+        let mut demux = TsDemuxer::default();
+        assert!(feed_contiguous(&mut demux, &stream).is_empty()); // emitted on NEXT PES start
         stream = packets_for(VIDEO_PID, &pes(0xE0, Some(999), &[0xAA]));
-        let events = demux.feed(&stream);
+        let events = feed_contiguous(&mut demux, &stream);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].stream, PesStream::Video);
         assert_eq!(events[0].pts_90k, Some(123_456_789));
@@ -550,9 +744,10 @@ mod tests {
         stream.extend(packets_for(AUDIO_PID, &pes(0xC0, Some(42), &[1, 2, 3])));
         stream.extend(packets_for(AUDIO_PID, &pes(0xC0, Some(84), &[4])));
 
-        let mut demux = TsDemuxer::new();
-        let events = demux.feed(&stream);
-        assert_eq!(demux.audio_pid(), Some(AUDIO_PID));
+        let mut demux = TsDemuxer::default();
+        demux.feed(&stream[..6]);
+        let events = feed_contiguous(&mut demux, &stream[6..]);
+        assert_eq!(demux.audio_pid, Some(AUDIO_PID));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].pts_90k, Some(42));
         assert_eq!(&events[0].data[..], &[1, 2, 3]);
@@ -565,8 +760,8 @@ mod tests {
         stream.extend(packets_for(AUDIO_PID, &pes(0xC0, Some(88_000), &[0x21])));
         stream.extend(packets_for(VIDEO_PID, &pes(0xE0, Some(93_000), &[0x41])));
 
-        let mut demux = TsDemuxer::new();
-        let events = demux.feed(&stream);
+        let mut demux = TsDemuxer::default();
+        let events = feed_contiguous(&mut demux, &stream);
         // Video PES emitted when the second video PES starts; audio PES is
         // still pending (emitted at finish or its successor).
         assert_eq!(events.len(), 1);
@@ -621,7 +816,7 @@ mod tests {
         stream.extend(&f2);
 
         // Feed byte-at-a-time (chunk-split frames).
-        let mut splitter = AdtsSplitter::new();
+        let mut splitter = AdtsSplitter::default();
         let mut frames = Vec::new();
         for byte in &stream {
             frames.extend(splitter.feed(&[*byte]));
@@ -643,9 +838,19 @@ mod tests {
     fn adts_garbage_resync() {
         let mut stream = vec![0x00, 0x13, 0x37];
         stream.extend(adts_frame(&[0xCC; 10]));
-        let mut splitter = AdtsSplitter::new();
+        let mut splitter = AdtsSplitter::default();
         let frames = splitter.feed(&stream);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].len(), 10);
+    }
+    #[test]
+    fn review_pat_accepts_nonzero_pointer_field() {
+        let packet = pat(0x100);
+        let offset = 5 + usize::from(packet[4]);
+        let mut payload = vec![1, 0xff];
+        payload.extend_from_slice(&packet[offset + 1..]);
+        let mut demux = TsDemuxer::default();
+        demux.feed(&ts_packet(0, true, &payload));
+        assert_eq!(demux.pmt_pid, Some(0x100));
     }
 }

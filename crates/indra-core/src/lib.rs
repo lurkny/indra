@@ -10,4 +10,4 @@ pub mod stream;
 pub mod tree;
 
 /// ALPN for the indra data-plane stream protocol.
-pub const STREAM_ALPN: &[u8] = b"/indra/stream/0";
+pub const STREAM_ALPN: &[u8] = b"/indra/stream/1";

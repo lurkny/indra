@@ -15,8 +15,7 @@ use bytes::Bytes;
 
 use crate::annexb::nal_ranges;
 
-/// Timescale for `mdhd` and the `tfdt`/`trun` timestamps. Audio durations
-/// use it too (1024 samples at 48 kHz = 1920 ticks).
+/// Video timescale. Audio uses its sample rate, with 1024 ticks per AAC frame.
 pub const TIMESCALE: u32 = 90000;
 
 pub const VIDEO_TRACK_ID: u32 = 1;
@@ -37,9 +36,9 @@ pub struct AudioTrackInfo<'a> {
 pub struct TrackSamples<'a> {
     /// 1 = video, 2 = audio.
     pub track_id: u32,
-    /// DTS of the first sample, in [`TIMESCALE`] units.
+    /// DTS of the first sample in its track timescale.
     pub base_dts: u64,
-    /// (duration in [`TIMESCALE`] units, payload) per sample.
+    /// (duration in track timescale units, payload) per sample.
     pub samples: &'a [(u32, Bytes)],
 }
 
@@ -71,11 +70,25 @@ pub fn init_segment(
     width: u32,
     height: u32,
     audio: Option<AudioTrackInfo>,
-) -> Bytes {
+) -> anyhow::Result<Bytes> {
+    anyhow::ensure!(
+        (4..=65535).contains(&sps.len()) && !pps.is_empty() && pps.len() <= 65535,
+        "invalid AVC parameter sets"
+    );
+    anyhow::ensure!(
+        width > 0 && height > 0 && width <= u16::MAX.into() && height <= u16::MAX.into(),
+        "invalid video dimensions"
+    );
+    if let Some(audio) = audio {
+        anyhow::ensure!(
+            (1..=65535).contains(&audio.sample_rate),
+            "unsupported audio sample rate"
+        );
+    }
     let mut out = Vec::with_capacity(1024);
     out.extend(ftyp(b"ftyp", b"iso6", &[b"iso6", b"dash", b"mp41"]));
     out.extend(bx(b"moov", &moov(sps, pps, width, height, audio)));
-    Bytes::from(out)
+    Ok(Bytes::from(out))
 }
 
 pub fn media_segment(
@@ -104,21 +117,29 @@ pub fn media_segment(
     let video_offset = audio_offset + audio_len as u32;
     let moof = build_moof(video_offset, audio_offset);
 
-    let mut mdat_body =
-        Vec::with_capacity(audio_len + video.samples.iter().map(|(_, s)| s.len()).sum::<usize>());
-    if let Some(audio) = &audio {
+    let mdat_len = audio_len
+        + video
+            .samples
+            .iter()
+            .map(|(_, sample)| sample.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(moof.len() + mdat_len + 40);
+    out.extend(ftyp(b"styp", b"msdh", &[b"msdh", b"msix"]));
+    out.extend(moof);
+    out.extend_from_slice(
+        &u32::try_from(mdat_len + 8)
+            .expect("bounded media segment")
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(b"mdat");
+    if let Some(audio) = audio {
         for (_, sample) in audio.samples {
-            mdat_body.extend_from_slice(sample);
+            out.extend_from_slice(sample);
         }
     }
     for (_, sample) in video.samples {
-        mdat_body.extend_from_slice(sample);
+        out.extend_from_slice(sample);
     }
-
-    let mut out = Vec::with_capacity(moof.len() + mdat_body.len() + 40);
-    out.extend(ftyp(b"styp", b"msdh", &[b"msdh", b"msix"]));
-    out.extend(moof);
-    out.extend(bx(b"mdat", &mdat_body));
     Bytes::from(out)
 }
 
@@ -269,7 +290,7 @@ fn video_mdia(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
 
 fn audio_mdia(info: AudioTrackInfo) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend(bx(b"mdhd", &mdhd(TIMESCALE)));
+    out.extend(bx(b"mdhd", &mdhd(info.sample_rate)));
     out.extend(bx(b"hdlr", &hdlr(b"soun", b"SoundHandler\0")));
 
     let mut minf = Vec::new();
@@ -490,7 +511,7 @@ mod tests {
 
     #[test]
     fn init_segment_video_only_structure() {
-        let init = init_segment(SPS, PPS, 320, 240, None);
+        let init = init_segment(SPS, PPS, 320, 240, None).unwrap();
         let names: Vec<[u8; 4]> = top_level_boxes(&init).iter().map(|b| b.0).collect();
         assert_eq!(names, [*b"ftyp", *b"moov"]);
 
@@ -541,16 +562,14 @@ mod tests {
                 sample_rate: 48000,
                 channels: 2,
             }),
-        );
+        )
+        .unwrap();
         let moov = find_box(&init, b"moov").unwrap();
         let trak = trak_by_id(moov, AUDIO_TRACK_ID).unwrap();
         let mdia = find_box(trak, b"mdia").unwrap();
-        // mdhd timescale is 90 kHz for the audio trak too.
+        // Audio uses its native sample rate, avoiding per-frame rounding.
         let mdhd = find_box(mdia, b"mdhd").unwrap();
-        assert_eq!(
-            u32::from_be_bytes(mdhd[12..16].try_into().unwrap()),
-            TIMESCALE
-        );
+        assert_eq!(u32::from_be_bytes(mdhd[12..16].try_into().unwrap()), 48_000);
         let minf = find_box(mdia, b"minf").unwrap();
         assert!(find_box(minf, b"smhd").is_some());
         let stbl = find_box(minf, b"stbl").unwrap();

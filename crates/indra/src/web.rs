@@ -9,17 +9,10 @@
 //! the first keyframe and audio before the first segment start are
 //! dropped.
 //!
-//! Timestamp policy: the media timeline is deterministic. Each track
-//! advances by nominal per-sample durations (video: 90000/fps ticks per
-//! AU; audio: 1024 samples at 90 kHz). So per-track tfdt is contiguous
-//! across segments and EXTINF equals the segment's true media duration.
-//! Frame `timestamp_ms` (source PTS in TS mode, arrival wall-clock in
-//! Annex B mode) only logs source-clock irregularity (x264 dup/drop).
-//! Never use it for timing: hls.js builds its timeline from EXTINF and
-//! MSE lands content per tfdt, so arrival-jitter timing makes the two
-//! diverge at each segment boundary (the bufferNudgeOnStall loop). Losses
-//! follow the same rule: close holes (and log them); do not emit
-//! discontinuities.
+//! Video timing follows the source clock. AAC uses its sample rate as its
+//! timescale so each frame lasts exactly 1024 ticks. Both tracks share the
+//! first IDR's timestamp as their origin. Loss or a clock reset starts a new
+//! HLS discontinuity and waits for another IDR.
 
 use std::{
     collections::VecDeque,
@@ -38,7 +31,7 @@ use axum::{
 use bytes::Bytes;
 use indra_core::stream::{Frame, Stream, StreamHeader};
 use tokio::{net::TcpListener, sync::broadcast};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     annexb::parse_sps_dimensions,
@@ -50,6 +43,8 @@ pub const DEFAULT_PORT: u16 = 8800;
 
 /// Segments kept in the sliding playlist window.
 const WINDOW: usize = 6;
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_SECONDS: u64 = 10;
 
 const PLAYER_HTML: &str = include_str!("player.html");
 
@@ -60,14 +55,14 @@ pub struct LiveState {
 
 #[derive(Default)]
 struct LiveInner {
+    epoch: u64,
+    discontinuities: u64,
+    origin_ms: Option<u64>,
+    pending_bytes: usize,
     header: Option<StreamHeader>,
     init: Option<Bytes>,
-    /// Next video DTS in 90 kHz ticks (advances by 90000/fps per AU).
-    video_next_dts: u64,
-    /// Next audio DTS in 90 kHz ticks (advances by 1024 samples per frame).
+    /// Next audio DTS in native sample-rate ticks (1024 per AAC frame).
     audio_next_dts: u64,
-    /// Last source timestamps per stream, for irregularity logging only.
-    last_ts: [Option<u64>; 2],
     /// Last seq per stream (wire format v2: seq is per stream).
     last_seq: [Option<u64>; 2],
     /// (`dts_ticks`, AVCC payload) of AUs for the not-yet-cut segment.
@@ -86,94 +81,135 @@ impl LiveState {
         })
     }
 
-    /// Stores the codec config and builds the init segment. HTTP handlers
-    /// answer 503 until this is called. A changed header rebuilds the init
-    /// segment in place; full re-init needs an epoch bump (future work).
-    pub fn set_header(&self, header: StreamHeader) {
-        let dims = parse_sps_dimensions(&header.sps).unwrap_or_else(|| {
-            warn!("could not parse SPS dimensions, defaulting to 0x0");
-            (0, 0)
-        });
+    /// Installs validated configuration, resetting playback on an epoch change.
+    pub fn set_session(&self, epoch: u64, header: StreamHeader) -> Result<()> {
+        header.validate()?;
+        crate::annexb::warn_if_browser_incompatible(&header.sps);
+        let dims = parse_sps_dimensions(&header.sps).context("invalid SPS dimensions")?;
+        anyhow::ensure!(
+            dims.0 > 0 && dims.1 > 0 && dims.0 <= u16::MAX.into() && dims.1 <= u16::MAX.into(),
+            "unsupported video dimensions"
+        );
         let audio = header.audio.as_ref().map(|a| AudioTrackInfo {
             asc: &a.asc,
             sample_rate: a.sample_rate,
             channels: a.channels,
         });
-        let init = fmp4::init_segment(&header.sps, &header.pps, dims.0, dims.1, audio);
-        let mut inner = self.inner.lock().unwrap();
-        info!(
-            width = dims.0,
-            height = dims.1,
-            fps = header.fps,
-            audio = header.audio.is_some(),
-            "codec config received"
-        );
+        let init = fmp4::init_segment(&header.sps, &header.pps, dims.0, dims.1, audio)?;
+        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        if inner.epoch == epoch
+            && let Some(current) = &inner.header
+        {
+            anyhow::ensure!(
+                current == &header,
+                "codec configuration changed without a new epoch"
+            );
+            return Ok(());
+        }
+        inner.reset_timeline();
+        inner.epoch = epoch;
         inner.init = Some(init);
         inner.header = Some(header);
+        Ok(())
     }
 
-    /// Buffers one video AU (AVCC). Cuts a segment when at least `fps`
-    /// AUs are buffered and a keyframe arrives, so each segment starts
-    /// with an IDR. Drops AUs before the first keyframe. Called by the
-    /// segmenter task.
-    fn push_video(&self, avcc: Bytes, seq: u64, is_idr: bool, ts_ms: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(header) = &inner.header else {
-            return; // no codec config yet: drop frames
-        };
-        let fps = u64::from(header.fps.max(1));
+    pub fn clear(&self, epoch: u64) {
+        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        inner.reset_timeline();
+        inner.epoch = epoch;
+        inner.header = None;
+        inner.init = None;
+    }
 
-        if inner.segments.is_empty() && inner.pending_video.is_empty() && !is_idr {
-            return; // join at the first keyframe
-        }
+    #[cfg(test)]
+    fn set_header(&self, header: StreamHeader) -> Result<()> {
+        self.set_session(0, header)
+    }
 
-        if dedupe(&mut inner.last_seq[0], seq, 2 * fps, "video") == Dedupe::Duplicate {
+    fn push_video(&self, avcc: Bytes, seq: u64, is_idr: bool, ts_ms: u64, epoch: u64) {
+        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        if inner.epoch != epoch {
             return;
         }
-
-        log_irregular(&mut inner.last_ts[0], ts_ms, 1000 / fps.max(1), "video");
-
-        // Deterministic timeline: nominal ticks per AU; never use
-        // arrival timestamps for timing.
-        let nominal_ticks = u64::from(TIMESCALE) / fps;
-        let dts = inner.video_next_dts;
-        inner.video_next_dts += nominal_ticks;
-        if inner.pending_video.len() as u64 >= fps && is_idr {
+        let Some(fps) = inner.header.as_ref().map(|h| u64::from(h.fps)) else {
+            return;
+        };
+        if inner.last_seq[0].is_some_and(|last| seq <= last) {
+            return;
+        }
+        let gap = inner.last_seq[0].is_some_and(|last| last.checked_add(1) != Some(seq));
+        let invalid_clock = inner.origin_ms.is_some_and(|origin| {
+            ts_ms < origin
+                || inner.pending_video.last().is_some_and(|(last, _)| {
+                    let dts = (ts_ms - origin).saturating_mul(90);
+                    dts <= *last || dts - last > MAX_PENDING_SECONDS * u64::from(TIMESCALE)
+                })
+        });
+        let too_large = inner.pending_bytes.saturating_add(avcc.len()) > MAX_PENDING_BYTES
+            || inner.pending_video.len() as u64 >= fps * MAX_PENDING_SECONDS;
+        if gap || invalid_clock || too_large {
+            warn!(
+                gap,
+                invalid_clock, too_large, "resetting playback at next keyframe"
+            );
+            inner.reset_timeline();
+        }
+        if inner.origin_ms.is_none() && !is_idr {
+            return;
+        }
+        let origin = *inner.origin_ms.get_or_insert(ts_ms);
+        let dts = ts_ms.saturating_sub(origin).saturating_mul(90);
+        if is_idr
+            && inner
+                .pending_video
+                .first()
+                .is_some_and(|(start, _)| dts.saturating_sub(*start) >= u64::from(TIMESCALE))
+        {
             cut_segment(&mut inner, dts);
         }
+        inner.last_seq[0] = Some(seq);
+        inner.pending_bytes += avcc.len();
         inner.pending_video.push((dts, avcc));
     }
 
-    /// Buffers one raw AAC frame. Drops audio before the first video AU
-    /// (the first IDR-aligned segment start).
-    fn push_audio(&self, sample: Bytes, seq: u64, ts_ms: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(sample_rate) = inner
+    fn push_audio(&self, sample: Bytes, seq: u64, ts_ms: u64, epoch: u64) {
+        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        if inner.epoch != epoch {
+            return;
+        }
+        let Some(rate) = inner
             .header
             .as_ref()
             .and_then(|h| h.audio.as_ref())
-            .map(|a| u64::from(a.sample_rate).max(1))
+            .map(|a| u64::from(a.sample_rate))
         else {
-            return; // no codec config yet, or a video-only stream: drop audio
+            return;
         };
-        if inner.segments.is_empty() && inner.pending_video.is_empty() {
-            return; // before the first segment start
-        }
-        let audio_fps = (sample_rate / 1024).max(1);
-        if dedupe(&mut inner.last_seq[1], seq, 2 * audio_fps, "audio") == Dedupe::Duplicate {
+        let Some(origin) = inner.origin_ms else {
+            return;
+        };
+        if ts_ms < origin || inner.last_seq[1].is_some_and(|last| seq <= last) {
             return;
         }
-
-        log_irregular(
-            &mut inner.last_ts[1],
-            ts_ms,
-            1024 * 1000 / sample_rate,
-            "audio",
-        );
-
-        let nominal_ticks = 1024 * u64::from(TIMESCALE) / sample_rate;
+        let source_dts = ts_ms.saturating_sub(origin).saturating_mul(rate) / 1000;
+        let gap = inner.last_seq[1].is_some_and(|last| last.checked_add(1) != Some(seq));
+        let clock_jump =
+            inner.last_seq[1].is_some() && source_dts.abs_diff(inner.audio_next_dts) > rate / 10;
+        if gap
+            || clock_jump
+            || inner.pending_bytes.saturating_add(sample.len()) > MAX_PENDING_BYTES
+            || inner.pending_audio.len() as u64 >= rate * MAX_PENDING_SECONDS / 1024
+        {
+            inner.reset_timeline();
+            return;
+        }
+        if inner.last_seq[1].is_none() {
+            inner.audio_next_dts = source_dts;
+        }
         let dts = inner.audio_next_dts;
-        inner.audio_next_dts += nominal_ticks;
+        inner.audio_next_dts += 1024;
+        inner.last_seq[1] = Some(seq);
+        inner.pending_bytes += sample.len();
         inner.pending_audio.push((dts, sample));
     }
 
@@ -188,8 +224,10 @@ impl LiveState {
             .max()
             .unwrap_or(1)
             .max(1);
+        let epoch = inner.epoch;
+        let discontinuities = inner.discontinuities;
         let mut out = format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-MAP:URI=\"/init.mp4\"\n"
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-DISCONTINUITY-SEQUENCE:{discontinuities}\n#EXT-X-MAP:URI=\"/init/{epoch}.mp4\"\n"
         );
         for (n, _, secs) in &inner.segments {
             out.push_str(&format!("#EXTINF:{secs:.3},\n/seg/{n}.m4s\n"));
@@ -197,6 +235,7 @@ impl LiveState {
         Some(out)
     }
 
+    #[cfg(test)]
     fn init_segment(&self) -> Option<Bytes> {
         self.inner.lock().unwrap().init.clone()
     }
@@ -212,48 +251,19 @@ impl LiveState {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Dedupe {
-    Accept,
-    Duplicate,
-}
-
-/// Per-stream duplicate handling on `seq`. Treats small backward jumps
-/// (re-parent overlap) as duplicates and large ones as rebaselines. The
-/// emitted timeline stays contiguous either way.
-fn dedupe(
-    last_seq: &mut Option<u64>,
-    seq: u64,
-    rebaseline_threshold: u64,
-    stream: &'static str,
-) -> Dedupe {
-    if let Some(last) = *last_seq
-        && seq <= last
-    {
-        if last - seq > rebaseline_threshold {
-            info!(stream, last, seq, "re-parent rebaseline: backward seq jump");
-        } else {
-            return Dedupe::Duplicate;
+impl LiveInner {
+    fn reset_timeline(&mut self) {
+        if self.origin_ms.is_some() {
+            self.discontinuities += 1;
         }
+        self.origin_ms = None;
+        self.pending_bytes = 0;
+        self.audio_next_dts = 0;
+        self.last_seq = [None; 2];
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        self.segments.clear();
     }
-    *last_seq = Some(seq);
-    Dedupe::Accept
-}
-
-/// Logs a source clock that deviates strongly from the nominal frame
-/// cadence (x264 dup/drop, capture hiccups). Debug level: does not affect
-/// the emitted timeline; helps diagnose the source.
-fn log_irregular(last_ts: &mut Option<u64>, ts_ms: u64, nominal_ms: u64, stream: &'static str) {
-    if let Some(last) = *last_ts {
-        let delta = ts_ms.saturating_sub(last);
-        if ts_ms < last || delta > 3 * nominal_ms.max(1) {
-            debug!(
-                stream,
-                last, ts_ms, nominal_ms, "source clock irregular (ignored for timing)"
-            );
-        }
-    }
-    *last_ts = Some(ts_ms);
 }
 
 /// Cuts the pending video AUs into a media segment covering
@@ -262,44 +272,36 @@ fn log_irregular(last_ts: &mut Option<u64>, ts_ms: u64, nominal_ms: u64, stream:
 /// contiguous by construction: each segment's base is the previous base
 /// plus the sum of its sample durations.
 fn cut_segment(inner: &mut LiveInner, next_segment_base_ticks: u64) {
-    // Copy the scalars; cloning the header per segment is wasteful, and
-    // the borrow would block the mutations below.
-    let Some((fps, audio_sample_rate, has_audio)) = inner.header.as_ref().map(|h| {
-        (
-            u64::from(h.fps.max(1)),
-            h.audio.as_ref().map_or(48_000, |a| a.sample_rate),
-            h.audio.is_some(),
-        )
-    }) else {
-        return;
-    };
-    let video_nominal_ticks = (u64::from(TIMESCALE) / fps) as u32;
-
+    let has_audio = inner.header.as_ref().is_some_and(|h| h.audio.is_some());
     let pending = std::mem::take(&mut inner.pending_video);
     let Some(&(seg_base_ticks, _)) = pending.first() else {
         return;
     };
-    // Move the payloads out of the pending list (avoids per-sample
-    // refcount bumps).
-    let video_samples: Vec<(u32, Bytes)> = pending
-        .into_iter()
-        .map(|(_, payload)| (video_nominal_ticks, payload))
-        .collect();
-
-    // Audio: drain everything buffered since the last cut. Pre-join audio
-    // was already dropped at push time, and the audio clock advances
-    // nominally per frame, so the audio track's tfdt chain is contiguous
-    // across segments. Assigning frames by video time range instead would
-    // drop late-arriving frames and tear the chain.
-    let audio_nominal_ticks = (1024 * u64::from(TIMESCALE) / u64::from(audio_sample_rate)) as u32;
-    let audio_base_ticks = inner
-        .pending_audio
-        .first()
-        .map_or(seg_base_ticks, |(dts, _)| *dts);
+    let mut pending = pending.into_iter().peekable();
+    let mut video_samples = Vec::new();
+    while let Some((dts, payload)) = pending.next() {
+        let end = pending
+            .peek()
+            .map_or(next_segment_base_ticks, |(dts, _)| *dts);
+        let Ok(duration) = u32::try_from(end.saturating_sub(dts)) else {
+            inner.reset_timeline();
+            return;
+        };
+        if duration == 0 {
+            inner.reset_timeline();
+            return;
+        }
+        inner.pending_bytes -= payload.len();
+        video_samples.push((duration, payload));
+    }
+    let audio_base_ticks = inner.pending_audio.first().map_or(0, |(dts, _)| *dts);
     let audio_samples: Vec<(u32, Bytes)> = inner
         .pending_audio
         .drain(..)
-        .map(|(_, sample)| (audio_nominal_ticks, sample))
+        .map(|(_, sample)| {
+            inner.pending_bytes -= sample.len();
+            (1024, sample)
+        })
         .collect();
 
     let n = inner.next_segment;
@@ -333,7 +335,7 @@ pub async fn run_segmenter(state: Arc<LiveState>, distributor: Arc<Distributor>)
     let mut rx = distributor.subscribe();
     loop {
         match rx.recv().await {
-            Ok(wire) => {
+            Ok((epoch, wire)) => {
                 let frame = match Frame::decode(wire) {
                     Ok(frame) => frame,
                     Err(err) => {
@@ -347,10 +349,16 @@ pub async fn run_segmenter(state: Arc<LiveState>, distributor: Arc<Distributor>)
                         // IDR-ness (the cut point).
                         let mut avcc = Vec::with_capacity(frame.payload.len());
                         let (_, is_idr) = fmp4::annexb_to_avcc(&frame.payload, &mut avcc);
-                        state.push_video(Bytes::from(avcc), frame.seq, is_idr, frame.timestamp_ms);
+                        state.push_video(
+                            Bytes::from(avcc),
+                            frame.seq,
+                            is_idr,
+                            frame.timestamp_ms,
+                            epoch,
+                        );
                     }
                     Stream::Audio => {
-                        state.push_audio(frame.payload, frame.seq, frame.timestamp_ms);
+                        state.push_audio(frame.payload, frame.seq, frame.timestamp_ms, epoch);
                     }
                 }
             }
@@ -370,7 +378,7 @@ pub async fn serve(state: Arc<LiveState>, port: u16, no_open: bool) -> Result<()
     let app = Router::new()
         .route("/", get(player))
         .route("/stream.m3u8", get(playlist))
-        .route("/init.mp4", get(init))
+        .route("/init/{name}", get(init))
         .route("/seg/{name}", get(segment))
         .with_state(state);
 
@@ -394,11 +402,10 @@ pub async fn serve(state: Arc<LiveState>, port: u16, no_open: bool) -> Result<()
     axum::serve(listener, app).await.context("playback server")
 }
 
-/// Opens `url` via xdg-open (best effort).
+/// Opens `url` with the platform browser (best effort).
 fn open_browser(url: &str) {
-    match std::process::Command::new("xdg-open").arg(url).spawn() {
-        Ok(_) => info!(url, "opened player page in browser"),
-        Err(err) => warn!("could not open browser ({err}); open {url} manually"),
+    if let Err(err) = open::that_detached(url) {
+        warn!("could not open browser ({err}); open {url} manually");
     }
 }
 
@@ -420,8 +427,18 @@ async fn playlist(State(state): State<Arc<LiveState>>) -> Response {
     }
 }
 
-async fn init(State(state): State<Arc<LiveState>>) -> Response {
-    match state.init_segment() {
+async fn init(State(state): State<Arc<LiveState>>, Path(name): Path<String>) -> Response {
+    let epoch = name
+        .strip_suffix(".mp4")
+        .and_then(|s| s.parse::<u64>().ok());
+    let init = {
+        let inner = state.inner.lock().expect("playback lock poisoned");
+        if epoch != Some(inner.epoch) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        inner.init.clone()
+    };
+    match init {
         Some(bytes) => ([(header::CONTENT_TYPE, "video/mp4")], bytes).into_response(),
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -449,29 +466,33 @@ mod tests {
 
     fn state_with_header(fps: u32) -> Arc<LiveState> {
         let state = LiveState::new();
-        state.set_header(StreamHeader {
-            codec: Codec::H264,
-            sps: SPS.to_vec(),
-            pps: PPS.to_vec(),
-            fps,
-            audio: None,
-        });
+        state
+            .set_header(StreamHeader {
+                codec: Codec::H264,
+                sps: SPS.to_vec(),
+                pps: PPS.to_vec(),
+                fps,
+                audio: None,
+            })
+            .unwrap();
         state
     }
 
     fn state_with_av_header(fps: u32) -> Arc<LiveState> {
         let state = LiveState::new();
-        state.set_header(StreamHeader {
-            codec: Codec::H264,
-            sps: SPS.to_vec(),
-            pps: PPS.to_vec(),
-            fps,
-            audio: Some(AudioConfig {
-                asc: vec![0x11, 0x90],
-                sample_rate: 48_000,
-                channels: 2,
-            }),
-        });
+        state
+            .set_header(StreamHeader {
+                codec: Codec::H264,
+                sps: SPS.to_vec(),
+                pps: PPS.to_vec(),
+                fps,
+                audio: Some(AudioConfig {
+                    asc: vec![0x11, 0x90],
+                    sample_rate: 48_000,
+                    channels: 2,
+                }),
+            })
+            .unwrap();
         state
     }
 
@@ -488,14 +509,14 @@ mod tests {
     fn segments_cut_at_keyframes_and_window_slides() {
         let state = state_with_header(2);
         // AUs before the first keyframe are dropped: no output yet.
-        state.push_video(au(0), 0, false, ts(0, 2));
-        state.push_video(au(1), 1, false, ts(1, 2));
+        state.push_video(au(0), 0, false, ts(0, 2), 0);
+        state.push_video(au(1), 1, false, ts(1, 2), 0);
         assert!(state.playlist().is_none());
 
         // From seq 2 on, every 4th AU is an IDR. With fps=2, each IDR
         // cuts once pending >= 2 → segments of 4 AUs starting with IDR.
         for i in 2..26u64 {
-            state.push_video(au(i as u8), i, i % 4 == 2, ts(i, 2));
+            state.push_video(au(i as u8), i, i % 4 == 2, ts(i, 2), 0);
         }
         // IDRs at 2,6,10,14,18,22 → segments [2-5],[6-9],[10-13],[14-17],
         // [18-21] = 5 complete segments, [22-25] pending.
@@ -507,7 +528,7 @@ mod tests {
         drop(inner);
 
         let playlist = state.playlist().unwrap();
-        assert!(playlist.contains("#EXT-X-MAP:URI=\"/init.mp4\""));
+        assert!(playlist.contains("#EXT-X-MAP:URI=\"/init/0.mp4\""));
         assert!(playlist.contains("#EXT-X-TARGETDURATION:2\n"));
         assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:0\n"));
         assert!(playlist.contains("#EXTINF:2.000,\n/seg/4.m4s\n"));
@@ -521,7 +542,7 @@ mod tests {
         // fps=1: cut at every IDR → AU n closes segment n-1; after 10 AUs
         // segments 0..=8 exist (AU 9 pending), window keeps the last 6.
         for i in 0..10u64 {
-            state.push_video(au(i as u8), i, true, ts(i, 1));
+            state.push_video(au(i as u8), i, true, ts(i, 1), 0);
         }
         let playlist = state.playlist().unwrap();
         assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:3\n"));
@@ -532,39 +553,41 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_seqs_skipped_and_clock_is_nominal() {
+    fn video_loss_starts_a_discontinuity_at_next_idr() {
         let state = state_with_header(2);
-        state.push_video(au(1), 0, true, 0); // first keyframe
-        state.push_video(au(1), 0, false, 0); // duplicate: skipped
-        state.push_video(au(2), 3, true, 1_500_000); // absurd ts: ignored
-        state.push_video(au(3), 4, true, 1_500_001); // IDR with full pending → cut
-        let inner = state.inner.lock().unwrap();
-        assert_eq!(inner.segments.len(), 1);
-        // The clock advances nominally regardless of source timestamps:
-        // 3 accepted frames at fps=2 → 3 × 45000 ticks.
-        assert_eq!(inner.video_next_dts, 3 * 45_000);
-        // Segment 0 covers the first 2 accepted frames → 2 × 0.5 s = 1.0 s.
-        assert_eq!(inner.segments[0].2, 1.0);
+        state.push_video(au(1), 0, true, 0, 0);
+        state.push_video(au(1), 0, false, 0, 0);
+        state.push_video(au(2), 3, false, 1500, 0);
+        assert!(state.inner.lock().unwrap().pending_video.is_empty());
+        state.push_video(au(3), 4, true, 2000, 0);
+        state.push_video(au(4), 5, false, 2500, 0);
+        state.push_video(au(5), 6, true, 3000, 0);
+        assert!(
+            state
+                .playlist()
+                .unwrap()
+                .contains("#EXT-X-DISCONTINUITY-SEQUENCE:1")
+        );
+        assert_eq!(state.inner.lock().unwrap().segments[0].2, 1.0);
     }
 
     #[test]
     fn audio_samples_ride_video_segments() {
         let state = state_with_av_header(2);
         // Audio before the first video AU is dropped.
-        state.push_audio(Bytes::from_static(b"a0"), 0, 0);
+        state.push_audio(Bytes::from_static(b"a0"), 0, 0, 0);
         // First IDR at t=0, then AUs; audio frames arrive interleaved.
-        state.push_video(au(1), 0, true, 0);
-        state.push_audio(Bytes::from_static(b"a1"), 1, 500);
-        state.push_video(au(2), 1, false, 500);
-        state.push_audio(Bytes::from_static(b"a2"), 2, 1000);
-        state.push_video(au(3), 2, true, 1000); // IDR → cut segment 0
-        state.push_audio(Bytes::from_static(b"a3"), 3, 1500);
+        state.push_video(au(1), 0, true, 0, 0);
+        state.push_audio(Bytes::from_static(b"a1"), 1, 100, 0);
+        state.push_video(au(2), 1, false, 500, 0);
+        state.push_audio(Bytes::from_static(b"a2"), 2, 121, 0);
+        state.push_video(au(3), 2, true, 1000, 0); // IDR → cut segment 0
+        state.push_audio(Bytes::from_static(b"a3"), 3, 142, 0);
 
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.segments.len(), 1);
-        // a0 dropped (pre-first-AU); with the nominal clock both a1 (dts 0)
-        // and a2 (dts 1920) fall inside segment 0's [0, 90000) range; a3
-        // (pushed after the cut) stays pending.
+        // Pre-IDR audio is dropped. The first two accepted samples are
+        // included in segment 0; the sample after the cut remains pending.
         assert_eq!(inner.pending_audio.len(), 1);
         assert_eq!(inner.pending_audio[0].1.as_ref(), b"a3");
         drop(inner);
@@ -582,8 +605,8 @@ mod tests {
     #[test]
     fn no_output_before_codec_config() {
         let state = LiveState::new();
-        state.push_video(au(1), 0, true, 0);
-        state.push_audio(Bytes::from_static(b"a"), 0, 0);
+        state.push_video(au(1), 0, true, 0, 0);
+        state.push_audio(Bytes::from_static(b"a"), 0, 0, 0);
         assert!(state.playlist().is_none());
         assert!(state.init_segment().is_none());
     }
@@ -635,82 +658,111 @@ mod tests {
             .collect()
     }
 
-    /// Feeds `count` AUs at `fps` with IDRs every `gop`, using deliberately
-    /// irregular timestamps (duplicates and jumps, like x264 dup/drop).
-    fn push_jittery(state: &Arc<LiveState>, fps: u64, gop: u64, count: u64) {
-        for i in 0..count {
-            // Duplicate every 5th timestamp, jump 3× nominal every 7th.
-            let ts = match i % 7 {
-                0 => i * 1000 / fps * 3,
-                _ if i % 5 == 0 => (i - 1) * 1000 / fps,
-                _ => i * 1000 / fps,
-            };
-            state.push_video(au(i as u8), i, i % gop == 0, ts);
+    #[test]
+    fn source_timestamps_determine_video_duration() {
+        let state = state_with_header(3);
+        for (i, timestamp) in [0, 333, 667, 1000, 1333, 1667, 2000]
+            .into_iter()
+            .enumerate()
+        {
+            state.push_video(au(i as u8), i as u64, i % 3 == 0, timestamp, 0);
+        }
+        let first = traf_timings(&state.segment(0).unwrap());
+        let second = traf_timings(&state.segment(1).unwrap());
+        assert_eq!(first[0], (1, 0, 90_000));
+        assert_eq!(second[0], (1, 90_000, 90_000));
+    }
+
+    #[test]
+    fn audio_44100_clock_is_exact_and_preserves_initial_offset() {
+        let state = LiveState::new();
+        state
+            .set_header(StreamHeader {
+                codec: Codec::H264,
+                sps: SPS.to_vec(),
+                pps: PPS.to_vec(),
+                fps: 1,
+                audio: Some(AudioConfig {
+                    asc: vec![0x12, 0x10],
+                    sample_rate: 44_100,
+                    channels: 2,
+                }),
+            })
+            .unwrap();
+        state.push_video(au(0), 0, true, 0, 0);
+        for seq in 0..44_100u64 {
+            let ts = 100 + seq * 1024 * 1000 / 44_100;
+            let vseq = ts / 1000;
+            if state.inner.lock().unwrap().last_seq[0] != Some(vseq) {
+                state.push_video(au(0), vseq, true, vseq * 1000, 0);
+            }
+            state.push_audio(Bytes::from_static(b"aac"), seq, ts, 0);
+        }
+        assert_eq!(
+            state.inner.lock().unwrap().audio_next_dts,
+            4410 + 44100 * 1024
+        );
+        let inner = state.inner.lock().unwrap();
+        for (_, segment, _) in &inner.segments {
+            let audio = traf_timings(segment)
+                .into_iter()
+                .find(|(id, _, _)| *id == 2)
+                .unwrap();
+            assert_eq!(audio.2 % 1024, 0);
         }
     }
 
     #[test]
-    fn jittery_timestamps_produce_stable_extinf_and_contiguous_tfdt() {
-        let state = state_with_header(6);
-        push_jittery(&state, 6, 6, 25); // gop 6 → 1 s segments
+    fn invalid_metadata_is_rejected_without_poisoning_state() {
+        let state = state_with_av_header(30);
+        let valid = state.inner.lock().unwrap().header.clone().unwrap();
+        for bad in [
+            StreamHeader {
+                sps: vec![],
+                ..valid.clone()
+            },
+            StreamHeader {
+                fps: 0,
+                ..valid.clone()
+            },
+            StreamHeader {
+                audio: Some(AudioConfig {
+                    asc: vec![0x11, 0x90],
+                    sample_rate: 0,
+                    channels: 2,
+                }),
+                ..valid.clone()
+            },
+        ] {
+            assert!(state.set_session(1, bad).is_err());
+            assert_eq!(state.inner.lock().unwrap().header.as_ref(), Some(&valid));
+        }
+    }
+
+    #[test]
+    fn epoch_change_resets_dedupe_and_versions_initialization() {
+        let state = state_with_header(1);
+        state.push_video(au(0), 500, true, 500_000, 0);
+        state.push_video(au(0), 501, true, 501_000, 0);
+        let header = state.inner.lock().unwrap().header.clone().unwrap();
+        state.set_session(2, header).unwrap();
+        state.push_video(au(0), 502, true, 502_000, 0); // queued old epoch
+        assert!(state.inner.lock().unwrap().pending_video.is_empty());
+        state.push_video(au(0), 0, true, 0, 2);
+        state.push_video(au(0), 1, true, 1000, 2);
+        assert!(state.segment(0).is_none());
         let playlist = state.playlist().unwrap();
-        // Every segment must report the nominal duration (6 frames / 6 fps).
-        for line in playlist.lines().filter(|l| l.starts_with("#EXTINF")) {
-            assert_eq!(line, "#EXTINF:1.000,", "unstable EXTINF: {line}");
-        }
-        // tfdt(n+1) == tfdt(n) + duration sum(n), exactly.
-        let nums: Vec<u32> = state
-            .inner
-            .lock()
-            .unwrap()
-            .segments
-            .iter()
-            .map(|(n, _, _)| *n)
-            .collect();
-        let mut prev: Option<(u64, u64)> = None;
-        for n in nums {
-            let seg = state.segment(n).unwrap();
-            let timings = traf_timings(&seg);
-            let (_, base, sum) = timings.iter().find(|(id, _, _)| *id == 1).unwrap();
-            if let Some((prev_base, prev_sum)) = prev {
-                assert_eq!(*base, prev_base + prev_sum, "video tfdt not contiguous");
-            }
-            prev = Some((*base, *sum));
-        }
+        assert!(playlist.contains("/init/2.mp4"));
+        assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:1"));
+        assert!(playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
     }
 
     #[test]
-    fn audio_tfdt_is_contiguous_with_nominal_clock() {
-        let state = state_with_av_header(6);
-        // 2 video segments (gop 6) with jittery video ts; audio pushed with
-        // jittery/duplicated ts too, 5 frames per video frame.
-        let mut aseq = 0u64;
-        for i in 0..13u64 {
-            let ts = if i % 3 == 0 {
-                i * 33
-            } else {
-                (i / 3) * 100 + 7
-            };
-            state.push_video(au(i as u8), i, i % 6 == 0, ts);
-            for _ in 0..5 {
-                state.push_audio(Bytes::from_static(b"a"), aseq, aseq * 21);
-                aseq += 1;
-            }
+    fn missing_keyframes_cannot_grow_pending_video_forever() {
+        let state = state_with_header(1);
+        for seq in 0..100 {
+            state.push_video(au(0), seq, seq == 0, seq * 1000, 0);
         }
-        let nums: Vec<u32> = {
-            let inner = state.inner.lock().unwrap();
-            assert!(inner.segments.len() >= 2);
-            inner.segments.iter().map(|(n, _, _)| *n).collect()
-        };
-        let mut prev: Option<(u64, u64)> = None;
-        for n in nums.into_iter().take(2) {
-            let seg = state.segment(n).unwrap();
-            let timings = traf_timings(&seg);
-            let (_, base, sum) = timings.iter().find(|(id, _, _)| *id == 2).unwrap();
-            if let Some((prev_base, prev_sum)) = prev {
-                assert_eq!(*base, prev_base + prev_sum, "audio tfdt not contiguous");
-            }
-            prev = Some((*base, *sum));
-        }
+        assert!(state.inner.lock().unwrap().pending_video.is_empty());
     }
 }

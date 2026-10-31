@@ -1,4 +1,4 @@
-//! Data plane: the `indra/stream/0` stream protocol.
+//! Data plane: the `indra/stream/1` stream protocol.
 //!
 //! ## Wire format (v2)
 //!
@@ -15,7 +15,7 @@
 //! - `seq`: monotonically increasing sequence number, PER STREAM, from 0.
 //! - `timestamp_ms`: media timestamp in milliseconds. In MPEG-TS ingest
 //!   mode this is the source PES PTS / 90 — the A/V sync clock. In Annex
-//!   B / synthetic modes it is the wall-clock send time.
+//!   B mode it is the nominal source time; synthetic mode uses wall-clock time.
 //! - `payload_len`: payload byte length. Must not exceed [`MAX_FRAME_LEN`].
 //!   Check it before any allocation trusts it.
 //! - `stream`: [`Stream`] tag (0 = video, 1 = audio). `reserved` must be 0.
@@ -105,6 +105,10 @@ pub fn parse_header(bytes: &[u8]) -> Result<&FrameHeader, FrameError> {
             len: payload_len as usize,
         });
     }
+    Stream::from_u8(header.stream)?;
+    if header.reserved != [0; 3] {
+        return Err(FrameError::Codec);
+    }
     Ok(header)
 }
 
@@ -114,7 +118,7 @@ pub struct Frame {
     /// Monotonically increasing sequence number, per stream, from 0.
     pub seq: u64,
     /// Media timestamp in milliseconds (source PTS in TS ingest mode,
-    /// wall-clock send time otherwise).
+    /// nominal source time for Annex B, wall-clock for synthetic data).
     pub timestamp_ms: u64,
     pub stream: Stream,
     pub payload: Bytes,
@@ -176,7 +180,7 @@ impl Frame {
 pub struct Subscribe {
     /// The stream root (source) to subscribe to.
     pub root: EndpointId,
-    /// The stream epoch the watcher wants, from the latest `StreamMeta`.
+    /// The stream epoch the watcher wants; zero requests the current epoch.
     pub epoch: u64,
 }
 
@@ -192,6 +196,11 @@ impl Subscribe {
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
         if bytes.len() < SUBSCRIBE_LEN {
             return Err(FrameError::Incomplete);
+        }
+        if bytes.len() > SUBSCRIBE_LEN {
+            return Err(FrameError::Trailing {
+                len: bytes.len() - SUBSCRIBE_LEN,
+            });
         }
         let raw: [u8; 32] = bytes[..32].try_into().unwrap();
         let root = EndpointId::from_bytes(&raw).map_err(|_| FrameError::Codec)?;
@@ -216,9 +225,8 @@ pub struct AudioConfig {
     pub channels: u8,
 }
 
-/// Codec configuration for the stream, sent postcard-serialized in
-/// `StreamMeta.header`. Watchers use it to build an fMP4 init segment
-/// before they remux for playback.
+/// Codec configuration carried directly in [`StreamSession`]. Watchers
+/// validate it before building an fMP4 initialization segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamHeader {
     pub codec: Codec,
@@ -233,11 +241,73 @@ pub struct StreamHeader {
 }
 
 impl StreamHeader {
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        postcard::to_stdvec(self).expect("postcard serialization failed")
+    /// Rejects unsupported or inconsistent codec settings before playback.
+    ///
+    /// # Errors
+    /// Returns [`FrameError::Codec`] for invalid AVC parameter-set lengths,
+    /// frame rates, or unsupported AAC-LC configuration.
+    pub fn validate(&self) -> Result<(), FrameError> {
+        if !(1..=240).contains(&self.fps)
+            || !(4..=65535).contains(&self.sps.len())
+            || self.sps[0] & 31 != 7
+            || self.pps.is_empty()
+            || self.pps.len() > 65535
+            || self.pps[0] & 31 != 8
+        {
+            return Err(FrameError::Codec);
+        }
+        if let Some(audio) = &self.audio {
+            const RATES: [u32; 13] = [
+                96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
+                7350,
+            ];
+            let [a, b] = audio.asc.as_slice() else {
+                return Err(FrameError::Codec);
+            };
+            let index = usize::from(((a & 7) << 1) | (b >> 7));
+            let channel_config = (b >> 3) & 15;
+            let channels = if channel_config == 7 {
+                8
+            } else {
+                channel_config
+            };
+            if audio.sample_rate > 65535
+                || a >> 3 != 2
+                || b & 7 != 0
+                || channel_config == 0
+                || channel_config > 7
+                || RATES.get(index) != Some(&audio.sample_rate)
+                || audio.channels != channels
+            {
+                return Err(FrameError::Codec);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Subscription response. Epoch zero is reserved for requesting the latest session.
+/// `None` identifies a synthetic stream; codec settings are serialized only once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSession {
+    pub root: EndpointId,
+    pub epoch: u64,
+    pub header: Option<StreamHeader>,
+}
+
+impl StreamSession {
+    /// Serializes the session for the subscription handshake.
+    ///
+    /// # Errors
+    /// Returns a serialization error if postcard cannot encode the session.
+    pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_stdvec(self)
     }
 
+    /// Decodes a session. Callers must validate the root, epoch and codec settings.
+    ///
+    /// # Errors
+    /// Returns a serialization error for malformed input.
     pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes(bytes)
     }
