@@ -1,18 +1,20 @@
 //! Control plane: one gossip topic carrying tree-management messages.
 
 use iroh_base::EndpointId;
-use iroh_gossip::proto::TopicId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Seed string hashed with SHA-256 to derive the control gossip topic id.
 pub const CONTROL_TOPIC_SEED: &str = "indra.control.v1";
 
-/// Derives the control-plane gossip [`TopicId`] as `sha256("indra.control.v1")`.
+/// Derives the control-plane gossip topic identifier as a domain-separated hash of the root identity.
 #[must_use]
-pub fn control_topic() -> TopicId {
-    let digest = Sha256::digest(CONTROL_TOPIC_SEED.as_bytes());
-    TopicId::from_bytes(digest.into())
+pub fn control_topic(root: &EndpointId) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(CONTROL_TOPIC_SEED.as_bytes());
+    hash.update(root.as_bytes());
+    let digest = hash.finalize();
+    digest.into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,14 +30,6 @@ pub enum ControlMessage {
         /// Changes on every heartbeat so gossip does not deduplicate
         /// otherwise-identical announcements.
         heartbeat_nonce: u64,
-    },
-    /// The root publishes static stream information.
-    StreamMeta {
-        root: EndpointId,
-        /// Bumped on stream restart.
-        epoch: u64,
-        /// Opaque codec/container header. Receivers need it to decode the stream.
-        header: Vec<u8>,
     },
     /// Hint that a node's parent went down. Triggers re-parenting.
     ParentDown {
@@ -58,15 +52,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn topic_id_is_stable() {
-        assert_eq!(
-            control_topic().as_bytes(),
-            &[
-                0xaf, 0x75, 0x8d, 0xf1, 0x73, 0xd6, 0x39, 0xdb, 0x2a, 0x64, 0x10, 0x0b, 0x21, 0x49,
-                0xaa, 0x1b, 0x4d, 0x7f, 0x70, 0xea, 0x0c, 0xa4, 0x64, 0xd8, 0x36, 0x2f, 0x62, 0x6d,
-                0x07, 0x78, 0xfb, 0xbc,
-            ]
-        );
+    fn topics_are_stable_and_isolated_by_root() {
+        let a = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let b = iroh_base::SecretKey::from_bytes(&[2; 32]).public();
+        assert_eq!(control_topic(&a), control_topic(&a));
+        assert_ne!(control_topic(&a), control_topic(&b));
     }
 
     #[test]

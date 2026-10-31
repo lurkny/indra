@@ -1533,7 +1533,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "iroh-base",
- "iroh-gossip",
  "postcard",
  "serde",
  "sha2",

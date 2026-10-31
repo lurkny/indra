@@ -27,7 +27,6 @@ pub struct Candidate {
     pub parent: Option<EndpointId>,
     pub last_seen: Instant,
 }
-impl Candidate {}
 
 /// In-memory table of parent candidates, keyed by endpoint id.
 #[derive(Debug, Default)]

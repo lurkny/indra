@@ -10,6 +10,7 @@
 mod annexb;
 mod data_plane;
 mod fmp4;
+mod ingest;
 mod source;
 mod tree;
 mod ts;
@@ -18,18 +19,17 @@ mod web;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
 use bytes::BytesMut;
 use clap::{Parser, Subcommand, ValueEnum};
-use data_plane::{Distributor, PayloadCheck};
+use data_plane::Distributor;
 use indra_core::{
     STREAM_ALPN,
     control::{self, ControlMessage},
-    stream::{Frame, StreamHeader},
 };
 use iroh::{
     Endpoint, EndpointId, RelayMode, SecretKey,
@@ -77,7 +77,7 @@ enum Command {
         #[arg(long, verbatim_doc_comment)]
         source: Option<PathBuf>,
         /// Nominal frame rate for `--source` pacing and segment duration.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
         fps: u32,
     },
     /// Watch a stream, given a host ticket.
@@ -123,7 +123,7 @@ impl From<RelayModeArg> for RelayMode {
     }
 }
 
-/// Server side of the `indra/stream/0` data-plane protocol: registers each
+/// Server side of the `indra/stream/1` data-plane protocol: registers each
 /// incoming connection as a child of the shared [`Distributor`].
 #[derive(Debug, Clone)]
 struct StreamProtocol {
@@ -183,7 +183,7 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
     info!(id = %endpoint.id(), "endpoint bound");
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor = Arc::new(Distributor::new(capacity));
+    let distributor = Arc::new(Distributor::new(endpoint.id(), capacity));
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(
@@ -201,57 +201,38 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
     let ticket = EndpointTicket::new(endpoint.addr());
     println!("host ticket: {ticket}");
 
-    let topic = control::control_topic();
+    let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&endpoint.id()));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
     let logger = tokio::spawn(log_gossip_events(receiver));
 
-    // Pick the media source. The codec header travels in a shared slot:
-    // prefilled for the file source, filled later for live stdin ingest
-    // (SPS/PPS arrive with the first bytes), `None` forever for synthetic
-    // (which broadcasts an empty header).
-    let header_slot = Arc::new(Mutex::new(None));
-    let (driver, announce_empty) = match source_path {
+    let driver = match source_path {
         Some(path) if path == Path::new("-") => {
-            info!("ingesting live H.264 Annex B stream from stdin");
-            (
-                tokio::spawn(run_live_source(
-                    distributor.clone(),
-                    header_slot.clone(),
-                    fps,
-                )),
-                false,
-            )
+            tokio::spawn(run_live_source(distributor.clone(), fps))
         }
         Some(path) => {
             let source = annexb::AnnexBSource::open(path, fps)
                 .with_context(|| format!("failed to open source {}", path.display()))?;
-            info!(
-                path = %path.display(),
-                aus = source.au_count(),
-                fps,
-                "streaming H.264 Annex B source"
-            );
-            annexb::warn_if_browser_incompatible(&source.stream_header().sps);
-            *header_slot.lock().unwrap() = Some(source.stream_header());
-            (tokio::spawn(run_source(source, distributor.clone())), false)
+            info!(aus = source.au_count(), "streaming file source");
+            distributor.set_header(Some(source.stream_header()))?;
+            tokio::spawn(run_source(source, distributor.clone()))
         }
         None => {
-            let source = SyntheticSource::new(SOURCE_INTERVAL, SOURCE_PAYLOAD_LEN);
-            (tokio::spawn(run_source(source, distributor.clone())), true)
+            distributor.set_header(None)?;
+            tokio::spawn(run_source(
+                SyntheticSource::new(SOURCE_INTERVAL, SOURCE_PAYLOAD_LEN),
+                distributor.clone(),
+            ))
         }
     };
-    let announcer = tokio::spawn(host_announce_loop(
-        sender,
-        endpoint.id(),
-        distributor,
-        header_slot,
-        announce_empty,
-    ));
+    let announcer = tokio::spawn(host_announce_loop(sender, endpoint.id(), distributor));
 
     tokio::signal::ctrl_c().await?;
     info!("shutting down");
-    router.shutdown().await.map_err(|e| anyhow!("{e}"))?;
+    router
+        .shutdown()
+        .await
+        .context("shut down protocol router")?;
     logger.abort();
     driver.abort();
     announcer.abort();
@@ -263,11 +244,7 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
 /// time. Detects the container: MPEG-TS (0x47 sync every 188 bytes) is
 /// demuxed to H.264 video + AAC audio; anything else is raw H.264 Annex B.
 /// On EOF, publishing stops but the process keeps serving children.
-async fn run_live_source(
-    distributor: Arc<Distributor>,
-    header_slot: Arc<Mutex<Option<StreamHeader>>>,
-    fps: u32,
-) {
+async fn run_live_source(distributor: Arc<Distributor>, fps: u32) {
     use tokio::io::AsyncReadExt as _;
 
     let mut stdin = tokio::io::stdin();
@@ -285,292 +262,33 @@ async fn run_live_source(
         }
     }
 
-    if ts::looks_like_ts(&initial) {
-        info!("stdin format auto-detected: MPEG-TS (H.264 + AAC)");
-        ts_ingest(&mut stdin, &initial, &distributor, &header_slot, fps).await;
+    let format = if ts::looks_like_ts(&initial) {
+        ingest::Format::TransportStream
     } else {
-        info!("stdin format auto-detected: raw H.264 Annex B");
-        annexb_ingest(&mut stdin, &initial, &distributor, &header_slot, fps).await;
-    }
-}
-
-/// Publishes one frame with a per-stream sequence number. Logs every 100th
-/// frame.
-fn publish_frame(
-    distributor: &Arc<Distributor>,
-    seqs: &mut [u64; 2],
-    stream: indra_core::stream::Stream,
-    ts_ms: u64,
-    payload: bytes::Bytes,
-) {
-    let idx = stream.as_u8() as usize;
-    let seq = seqs[idx];
-    let frame = Frame {
-        seq,
-        timestamp_ms: ts_ms,
-        stream,
-        payload,
+        ingest::Format::AnnexB
     };
-    if seq.is_multiple_of(100) {
-        info!(
-            ?stream,
-            seq,
-            children = distributor.child_count(),
-            "live source"
-        );
-    }
-    seqs[idx] += 1;
-    distributor.publish(&frame);
-}
-
-/// Stores the video codec config in the shared header slot. Keeps the
-/// audio config already found (TS mode).
-fn set_video_header(
-    header_slot: &Arc<Mutex<Option<StreamHeader>>>,
-    sps: Vec<u8>,
-    pps: Vec<u8>,
-    fps: u32,
-    audio: Option<indra_core::stream::AudioConfig>,
-) {
-    // An SPS/PPS change mid-stream (e.g. resolution switch) updates the
-    // header in place. Correct handling needs an epoch bump so watchers
-    // re-init their decoders. Future work.
-    info!("codec config parsed from live stream");
-    annexb::warn_if_browser_incompatible(&sps);
-    *header_slot.lock().unwrap() = Some(StreamHeader {
-        codec: indra_core::stream::Codec::H264,
-        sps,
-        pps,
-        fps,
-        audio,
-    });
-}
-
-/// Raw H.264 Annex B ingest from stdin.
-async fn annexb_ingest(
-    stdin: &mut tokio::io::Stdin,
-    initial: &[u8],
-    distributor: &Arc<Distributor>,
-    header_slot: &Arc<Mutex<Option<StreamHeader>>>,
-    fps: u32,
-) {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut splitter = annexb::AuSplitter::new();
-    let mut seqs = [0u64; 2];
-    let mut chunk = [0u8; 64 * 1024];
-
-    for au in splitter.feed(initial) {
-        publish_frame(
-            distributor,
-            &mut seqs,
-            indra_core::stream::Stream::Video,
-            source::now_ms(),
-            au,
-        );
-    }
-    if let Some((sps, pps)) = splitter.take_codec_change() {
-        set_video_header(header_slot, sps, pps, fps, None);
-    }
-
-    loop {
-        match stdin.read(&mut chunk).await {
-            Ok(0) => {
-                for au in splitter.finish() {
-                    publish_frame(
-                        distributor,
-                        &mut seqs,
-                        indra_core::stream::Stream::Video,
-                        source::now_ms(),
-                        au,
-                    );
-                }
-                info!(
-                    frames = seqs[0],
-                    "source ended (stdin EOF); still serving children"
-                );
-                return;
+    let mut ingest = ingest::Ingest::new(format, fps);
+    let result: Result<()> = async {
+        ingest.feed(&initial, &distributor)?;
+        loop {
+            let n = stdin.read(&mut chunk).await.context("read live source")?;
+            if n == 0 {
+                return ingest.finish(&distributor);
             }
-            Ok(n) => {
-                for au in splitter.feed(&chunk[..n]) {
-                    publish_frame(
-                        distributor,
-                        &mut seqs,
-                        indra_core::stream::Stream::Video,
-                        source::now_ms(),
-                        au,
-                    );
-                }
-                // SPS/PPS can be captured without an AU completing.
-                if let Some((sps, pps)) = splitter.take_codec_change() {
-                    set_video_header(header_slot, sps, pps, fps, None);
-                }
-            }
-            Err(err) => {
-                warn!("stdin read error: {err}; still serving children");
-                return;
-            }
+            ingest.feed(&chunk[..n], &distributor)?;
         }
+    }
+    .await;
+    if let Err(err) = result {
+        warn!("source ended with an error: {err:#}");
     }
 }
 
-/// MPEG-TS ingest: demuxes to H.264 video + AAC audio. Video PES payloads
-/// feed the Annex B AU splitter, audio PES payloads the ADTS splitter.
-/// Frame timestamps come from the PES PTS (90 kHz → ms); this is the A/V
-/// sync clock. A video AU completes when the *next* frame's PES arrives,
-/// so an AU gets the previous video PES's PTS. This is exact for one frame
-/// per PES, which is what ffmpeg writes.
-async fn ts_ingest(
-    stdin: &mut tokio::io::Stdin,
-    initial: &[u8],
-    distributor: &Arc<Distributor>,
-    header_slot: &Arc<Mutex<Option<StreamHeader>>>,
-    fps: u32,
-) {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut demux = ts::TsDemuxer::new();
-    let mut video = annexb::AuSplitter::new();
-    let mut audio = ts::AdtsSplitter::new();
-    let mut seqs = [0u64; 2];
-    let mut chunk = [0u8; 64 * 1024];
-
-    let mut cur_pts: Option<u64> = None;
-    let mut prev_pts: Option<u64> = None;
-    let mut audio_pts: Option<u64> = None;
-    let mut audio_idx: u64 = 0;
-    let mut audio_cfg: Option<indra_core::stream::AudioConfig> = None;
-    let mut sample_rate = 48_000u64;
-
-    let mut feed = |data: &[u8]| {
-        let events = demux.feed(data);
-        if demux.take_streams_changed() {
-            info!(
-                video_pid = ?demux.video_pid(),
-                audio_pid = ?demux.audio_pid(),
-                "TS elementary streams discovered"
-            );
-        }
-        for ev in events {
-            match ev.stream {
-                ts::PesStream::Video => {
-                    prev_pts = cur_pts;
-                    cur_pts = ev.pts_90k;
-                    let ts_ms = prev_pts.or(cur_pts).unwrap_or(0) / 90;
-                    for au in video.feed(&ev.data) {
-                        publish_frame(
-                            distributor,
-                            &mut seqs,
-                            indra_core::stream::Stream::Video,
-                            ts_ms,
-                            au,
-                        );
-                    }
-                    if let Some((sps, pps)) = video.take_codec_change() {
-                        set_video_header(header_slot, sps, pps, fps, audio_cfg.clone());
-                    }
-                }
-                ts::PesStream::Audio => {
-                    audio_pts = ev.pts_90k;
-                    audio_idx = 0;
-                    for frame in audio.feed(&ev.data) {
-                        let ts_ms =
-                            audio_pts.unwrap_or(0) / 90 + audio_idx * 1024 * 1000 / sample_rate;
-                        publish_frame(
-                            distributor,
-                            &mut seqs,
-                            indra_core::stream::Stream::Audio,
-                            ts_ms,
-                            frame,
-                        );
-                        audio_idx += 1;
-                    }
-                    if let Some(cfg) = audio.take_codec_change() {
-                        sample_rate = u64::from(cfg.sample_rate);
-                        info!(
-                            sample_rate = cfg.sample_rate,
-                            channels = cfg.channels,
-                            "audio codec config parsed from TS"
-                        );
-                        audio_cfg = Some(cfg);
-                        if let Some(h) = header_slot.lock().unwrap().as_mut() {
-                            h.audio = audio_cfg.clone();
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    feed(initial);
-    loop {
-        match stdin.read(&mut chunk).await {
-            Ok(0) => {
-                for ev in demux.finish() {
-                    let tail = match ev.stream {
-                        ts::PesStream::Video => video.feed(&ev.data),
-                        ts::PesStream::Audio => {
-                            for frame in audio.feed(&ev.data) {
-                                let ts_ms = audio_pts.unwrap_or(0) / 90
-                                    + audio_idx * 1024 * 1000 / sample_rate;
-                                publish_frame(
-                                    distributor,
-                                    &mut seqs,
-                                    indra_core::stream::Stream::Audio,
-                                    ts_ms,
-                                    frame,
-                                );
-                                audio_idx += 1;
-                            }
-                            Vec::new()
-                        }
-                    };
-                    let ts_ms = cur_pts.unwrap_or(0) / 90;
-                    for au in tail {
-                        publish_frame(
-                            distributor,
-                            &mut seqs,
-                            indra_core::stream::Stream::Video,
-                            ts_ms,
-                            au,
-                        );
-                    }
-                }
-                for au in video.finish() {
-                    publish_frame(
-                        distributor,
-                        &mut seqs,
-                        indra_core::stream::Stream::Video,
-                        cur_pts.unwrap_or(0) / 90,
-                        au,
-                    );
-                }
-                info!(
-                    video_frames = seqs[0],
-                    audio_frames = seqs[1],
-                    "source ended (stdin EOF); still serving children"
-                );
-                return;
-            }
-            Ok(n) => feed(&chunk[..n]),
-            Err(err) => {
-                warn!("stdin read error: {err}; still serving children");
-                return;
-            }
-        }
-    }
-}
-
-/// Broadcasts the host's Announce (depth 0) on each tick, plus `StreamMeta`
-/// once the codec header is known. If `announce_empty` is set (synthetic
-/// source), an empty header goes out from the start. If not, `StreamMeta`
-/// waits until the header slot is filled (live ingest).
+/// Announces the root's current available capacity.
 async fn host_announce_loop(
     sender: GossipSender,
     self_id: EndpointId,
     distributor: Arc<Distributor>,
-    header_slot: Arc<Mutex<Option<StreamHeader>>>,
-    announce_empty: bool,
 ) {
     let mut tick = tokio::time::interval(tree::ANNOUNCE_INTERVAL);
     let mut heartbeat_nonce = tree::HeartbeatNonce::new(&self_id);
@@ -587,25 +305,6 @@ async fn host_announce_loop(
             },
         )
         .await;
-        let header = {
-            let slot = header_slot.lock().unwrap();
-            match &*slot {
-                Some(header) => Some(header.encode()),
-                None if announce_empty => Some(Vec::new()),
-                None => None,
-            }
-        };
-        if let Some(header) = header {
-            tree::broadcast_control(
-                &sender,
-                &ControlMessage::StreamMeta {
-                    root: self_id,
-                    epoch: 0,
-                    header,
-                },
-            )
-            .await;
-        }
     }
 }
 
@@ -659,7 +358,7 @@ async fn watch(
     info!(id = %endpoint.id(), "endpoint bound");
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor = Arc::new(Distributor::new(capacity));
+    let distributor = Arc::new(Distributor::new(root, capacity));
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(
@@ -679,12 +378,11 @@ async fn watch(
     let own_ticket = EndpointTicket::new(endpoint.addr());
     println!("watch ticket: {own_ticket}");
 
-    let topic = control::control_topic();
+    let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&root));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![root]).await?.split();
 
     let live = LiveState::new();
-    let check = Arc::new(Mutex::new(PayloadCheck::Unknown));
     let segmenter = tokio::spawn(web::run_segmenter(live.clone(), distributor.clone()));
     let web_task = tokio::spawn({
         let live = live.clone();
@@ -696,7 +394,7 @@ async fn watch(
     });
 
     let (tx, rx) = mpsc::channel(64);
-    let pump = tokio::spawn(pump_gossip_events(receiver, tx, live, check.clone()));
+    let pump = tokio::spawn(pump_gossip_events(receiver, tx));
 
     // The tree node owns parent selection, healing, and our announcements.
     let node = tree::TreeNode::new(
@@ -706,13 +404,16 @@ async fn watch(
         root,
         ticket.endpoint_addr().clone(),
         parent_ticket.map(|t| t.endpoint_addr().clone()),
-        check,
+        live,
     );
     let tree_task = tokio::spawn(node.run(rx));
 
     tokio::signal::ctrl_c().await?;
     info!("shutting down");
-    router.shutdown().await.map_err(|e| anyhow!("{e}"))?;
+    router
+        .shutdown()
+        .await
+        .context("shut down protocol router")?;
     pump.abort();
     tree_task.abort();
     segmenter.abort();
@@ -720,25 +421,14 @@ async fn watch(
     Ok(())
 }
 
-/// Forwards decoded control messages to the tree node and logs membership
-/// events until the topic closes. On `StreamMeta`, caches the codec config
-/// for the remuxer and sets the payload-verification mode for the source
-/// type.
-async fn pump_gossip_events(
-    mut receiver: GossipReceiver,
-    tx: mpsc::Sender<ControlMessage>,
-    live: Arc<LiveState>,
-    check: Arc<Mutex<PayloadCheck>>,
-) {
+/// Forwards decoded topology messages to the tree node.
+async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<ControlMessage>) {
     use n0_future::StreamExt as _;
 
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
                 Ok(decoded) => {
-                    if let ControlMessage::StreamMeta { header, .. } = &decoded {
-                        handle_stream_meta(header, &live, &check);
-                    }
                     if tx.send(decoded).await.is_err() {
                         return;
                     }
@@ -753,21 +443,6 @@ async fn pump_gossip_events(
             Ok(Event::Lagged) => warn!("gossip event stream lagged, messages dropped"),
             Err(err) => warn!("gossip error: {err}"),
         }
-    }
-}
-
-fn handle_stream_meta(header: &[u8], live: &Arc<LiveState>, check: &Arc<Mutex<PayloadCheck>>) {
-    if header.is_empty() {
-        // Synthetic source: enable pattern verification.
-        *check.lock().unwrap() = PayloadCheck::Synthetic;
-        return;
-    }
-    match StreamHeader::decode(header) {
-        Ok(stream_header) => {
-            *check.lock().unwrap() = PayloadCheck::None;
-            live.set_header(stream_header);
-        }
-        Err(err) => warn!("failed to decode stream header: {err}"),
     }
 }
 

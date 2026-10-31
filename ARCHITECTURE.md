@@ -13,7 +13,7 @@ flowchart LR
     browser["Local browser<br/>hls.js or native HLS"]
 
     subgraph control["Control plane — iroh-gossip topic"]
-        topic(("indra.control.v1"))
+        topic(("SHA-256(seed + root identity)"))
     end
 
     subgraph host["Host node — indra host"]
@@ -62,7 +62,7 @@ flowchart LR
     b_dist --> b_router
     b_router <-->|"QUIC connection<br/>Subscribe / Frames"| c_router
 
-    host_router <-->|"Announce + StreamMeta"| topic
+    host_router <-->|"Announce"| topic
     a_router <-->|"Announce + ParentDown"| topic
     b_router <-->|"Announce + ParentDown"| topic
     c_router <-->|"Announce + ParentDown"| topic
@@ -147,11 +147,10 @@ sequenceDiagram
     participant B as Local browser
 
     H->>G: Announce(depth=0, capacity, heartbeat nonce)
-    H->>G: StreamMeta(root, epoch, codec header)
     W->>G: Join using host endpoint ticket
-    G-->>W: Announce + StreamMeta
+    G-->>W: Announce
     W->>H: Open QUIC connection and send Subscribe(root, epoch)
-    H-->>W: Open uni stream and send encoded Frames
+    H-->>W: Open uni stream, send StreamSession, then encoded Frames
     W->>W: Verify, collect stats, publish to Distributor
     W->>G: Announce(parent=Host, depth=1, available capacity)
     C->>W: Subscribe over QUIC
@@ -169,7 +168,24 @@ sequenceDiagram
 
 | Path | Transport | Direction | Payload |
 | --- | --- | --- | --- |
-| Control plane | `iroh-gossip` | Every node ↔ topic | `Announce` with heartbeat nonce, `StreamMeta`, `ParentDown` |
-| Subscription | QUIC uni stream, ALPN `/indra/stream/0` | Child → parent | 40-byte `Subscribe { root, epoch }` |
+| Control plane | `iroh-gossip` | Every node ↔ topic | `Announce` with heartbeat nonce, `ParentDown` |
+| Subscription | QUIC uni stream, ALPN `/indra/stream/1` | Child → parent | 40-byte `Subscribe { root, epoch }` |
+| Subscription response | QUIC uni stream, same connection | Parent → child | Bounded u32-length-prefixed postcard `StreamSession { root, epoch, header }`; header is typed codec configuration or absent for synthetic streams |
 | Media data | QUIC uni stream, same connection | Parent → child | Repeated 24-byte frame headers + H.264/AAC payloads |
 | Local playback | HTTP on `127.0.0.1` | Browser ↔ watcher | Player HTML, M3U8, fMP4 init segment, M4S segments |
+
+The `/indra/stream/1` handshake is incompatible with `/indra/stream/0`; all
+nodes in a tree must be upgraded together. Codec metadata is delivered directly
+on every subscription, including late joins. Epoch zero in a request means
+“current session”; a nonzero epoch must match. Root mismatches are rejected.
+The host changes its epoch on restart or codec changes. Forwarders end old
+subscriptions on an epoch change and propagate the new session after reconnecting.
+
+Playback uses source timestamps for video and the AAC sample rate as the audio
+track timescale. Both tracks share the first IDR timestamp as their origin.
+Missing frames or clock resets discard incomplete segments and wait for an IDR,
+with an HLS discontinuity sequence change. Epochs version initialization URLs;
+segment numbers remain increasing across resets. Pending media is bounded by
+bytes and sample count. The supported input remains H.264 without B-frames and
+AAC-LC with one 1024-sample block per ADTS frame and explicit channel configuration;
+audio sample rates above 65535 Hz are rejected by the current MP4 sample entry.

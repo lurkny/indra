@@ -3,6 +3,7 @@ name = "indra"
 description = "p2p live-video distribution built on iroh"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 indra-core.workspace = true
@@ -20,3 +21,9 @@ open = "5"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
