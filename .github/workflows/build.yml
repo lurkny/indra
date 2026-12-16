@@ -20,6 +20,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - run: cargo doc --no-deps -p indra-core --locked
+      - name: Install broadcast test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Verify TCP and SRT broadcasts across publisher restarts
+        timeout-minutes: 6
+        run: |
+          cargo build --locked -p indra
+          python3 scripts/test-broadcast.py target/debug/indra
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

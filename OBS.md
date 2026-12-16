@@ -105,3 +105,19 @@ transport overhead and counts each frame once, regardless of fan-out. A
 direct registration can still be waiting for stream metadata. Other routes
 are estimates from recent gossip, limited to 2,048 reported peers. These
 figures describe the observed tree and cannot provide an exact viewer count.
+
+## Automated broadcast check
+
+Run from the repository root with Python 3.9+, FFmpeg with libx264, AAC
+and SRT support, and ffprobe on your PATH.
+
+```sh
+cargo build --locked -p indra
+python3 scripts/test-broadcast.py target/debug/indra
+```
+
+The test starts relay-disabled hosts and watchers with temporary identities
+and automatically assigned ports. It generates a test pattern and stereo
+audio, verifies the dashboard and decodes the watcher's HLS output, then
+restarts the encoder and checks for a fresh epoch on the same host and
+watcher. It runs once per transport. No camera or OBS installation is needed.
