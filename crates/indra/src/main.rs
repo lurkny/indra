@@ -1,7 +1,7 @@
 //! indra: p2p live-video distribution over iroh.
 //!
 //! - `indra host` runs a stream host: persistent identity, gossip control
-//!   plane, a media source (synthetic, or H.264 Annex B via `--source`), and
+//!   plane, a media source (synthetic, file, stdin, or network), and
 //!   a join ticket.
 //! - `indra watch` subscribes to a host, or to another watcher via
 //!   `--parent-ticket`. It re-serves the frame stream to its own children
@@ -11,6 +11,7 @@ mod annexb;
 mod data_plane;
 mod fmp4;
 mod ingest;
+mod publisher;
 mod source;
 mod tree;
 mod ts;
@@ -70,13 +71,17 @@ enum Command {
         /// Maximum number of children to serve.
         #[arg(long, default_value_t = 8)]
         capacity: u32,
-        /// H.264 Annex B source: a `.h264` file (looped), or `-` to ingest
-        /// a live Annex B stream from stdin, e.g.
-        ///   ffmpeg -f x11grab -framerate 30 -i :0.0 -c:v libx264 -tune zerolatency -bf 0 -g 30 -f h264 - | indra host --source -
-        /// Without this flag, the host streams a synthetic test pattern.
-        #[arg(long, verbatim_doc_comment)]
+        /// Accept MPEG-TS from one encoder at tcp://IP:PORT.
+        #[arg(long, conflicts_with = "source")]
+        listen: Option<publisher::ListenAddr>,
+        /// Disable relays for local or LAN broadcasts.
+        #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
+        relay_mode: RelayModeArg,
+        /// Loop an Annex B file, or use - for live Annex B or MPEG-TS from stdin.
+        /// With neither source nor listener the host generates a test pattern.
+        #[arg(long)]
         source: Option<PathBuf>,
-        /// Nominal frame rate for `--source` pacing and segment duration.
+        /// Nominal video frame rate for file and live sources.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
         fps: u32,
     },
@@ -149,8 +154,20 @@ async fn main() -> Result<()> {
             key_file,
             capacity,
             source,
+            listen,
+            relay_mode,
             fps,
-        } => host(&key_file, capacity, source.as_deref(), fps).await,
+        } => {
+            host(
+                &key_file,
+                capacity,
+                source.as_deref(),
+                listen,
+                relay_mode,
+                fps,
+            )
+            .await
+        }
         Command::Watch {
             ticket,
             relay_mode,
@@ -172,10 +189,22 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u32) -> Result<()> {
+async fn host(
+    key_file: &Path,
+    capacity: u32,
+    source_path: Option<&Path>,
+    listen: Option<publisher::ListenAddr>,
+    relay_mode: RelayModeArg,
+    fps: u32,
+) -> Result<()> {
+    let listener = match listen {
+        Some(addr) => Some(addr.bind().await?),
+        None => None,
+    };
     let secret_key = load_or_generate_key(key_file)?;
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
+        .relay_mode(relay_mode.into())
         .address_lookup(MdnsAddressLookup::builder())
         .bind()
         .await
@@ -197,7 +226,9 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
 
     // Wait for a home-relay connection so the ticket below has usable
     // addressing information.
-    endpoint.online().await;
+    if !matches!(relay_mode, RelayModeArg::Disabled) {
+        endpoint.online().await;
+    }
     let ticket = EndpointTicket::new(endpoint.addr());
     println!("host ticket: {ticket}");
 
@@ -206,23 +237,32 @@ async fn host(key_file: &Path, capacity: u32, source_path: Option<&Path>, fps: u
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
     let logger = tokio::spawn(log_gossip_events(receiver));
 
-    let driver = match source_path {
-        Some(path) if path == Path::new("-") => {
-            tokio::spawn(run_live_source(distributor.clone(), fps))
-        }
-        Some(path) => {
-            let source = annexb::AnnexBSource::open(path, fps)
-                .with_context(|| format!("failed to open source {}", path.display()))?;
-            info!(aus = source.au_count(), "streaming file source");
-            distributor.set_header(Some(source.stream_header()))?;
-            tokio::spawn(run_source(source, distributor.clone()))
-        }
-        None => {
-            distributor.set_header(None)?;
-            tokio::spawn(run_source(
-                SyntheticSource::new(SOURCE_INTERVAL, SOURCE_PAYLOAD_LEN),
-                distributor.clone(),
-            ))
+    let driver = if let Some(listener) = listener {
+        let distributor = distributor.clone();
+        tokio::spawn(async move {
+            if let Err(err) = publisher::run(listener, distributor, fps).await {
+                warn!("publisher listener ended: {err:#}");
+            }
+        })
+    } else {
+        match source_path {
+            Some(path) if path == Path::new("-") => {
+                tokio::spawn(run_live_source(distributor.clone(), fps))
+            }
+            Some(path) => {
+                let source = annexb::AnnexBSource::open(path, fps)
+                    .with_context(|| format!("failed to open source {}", path.display()))?;
+                info!(aus = source.au_count(), "streaming file source");
+                distributor.set_header(Some(source.stream_header()))?;
+                tokio::spawn(run_source(source, distributor.clone()))
+            }
+            None => {
+                distributor.set_header(None)?;
+                tokio::spawn(run_source(
+                    SyntheticSource::new(SOURCE_INTERVAL, SOURCE_PAYLOAD_LEN),
+                    distributor.clone(),
+                ))
+            }
         }
     };
     let announcer = tokio::spawn(host_announce_loop(sender, endpoint.id(), distributor));
