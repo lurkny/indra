@@ -518,7 +518,7 @@ impl AdtsSplitter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -684,6 +684,13 @@ mod tests {
     const VIDEO_PID: u16 = 0x101;
     const AUDIO_PID: u16 = 0x102;
     const PMT_PID: u16 = 0x100;
+
+    pub(crate) fn video_ts() -> Vec<u8> {
+        let mut stream = pat_pmt();
+        let video = crate::ingest::tests::video_input();
+        stream.extend(packets_for(VIDEO_PID, &pes(0xe0, Some(90000), &video)));
+        stream
+    }
 
     fn pat_pmt() -> Vec<u8> {
         let mut v = pat(PMT_PID);
