@@ -34,7 +34,7 @@ use crate::{
 /// How often nodes announce themselves and re-evaluate their parent.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Drop a candidate if it does not re-announce within this window.
-const CANDIDATE_TTL: Duration = Duration::from_secs(15);
+pub(crate) const CANDIDATE_TTL: Duration = Duration::from_secs(15);
 
 /// Produces a different nonce for each control-plane heartbeat.
 ///

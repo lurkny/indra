@@ -55,6 +55,10 @@ impl Ingest {
         }
     }
 
+    pub fn video_frames(&self) -> u64 {
+        self.video.seq
+    }
+
     pub fn feed(&mut self, bytes: &[u8], distributor: &Distributor) -> Result<()> {
         if let Some(transport) = &mut self.transport {
             for pes in transport.demux.feed(bytes) {
@@ -214,10 +218,10 @@ impl Transport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn video_input() -> Vec<u8> {
+    pub(crate) fn video_input() -> Vec<u8> {
         let sps = [
             0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03,
             0x00, 0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,

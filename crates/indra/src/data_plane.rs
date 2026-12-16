@@ -24,7 +24,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -86,6 +89,8 @@ pub struct Distributor {
     max_children: u32,
     root: EndpointId,
     session: watch::Sender<Option<StreamSession>>,
+    // Survives the gap between publisher connections, when session is None.
+    last_host_epoch: AtomicU64,
 }
 
 impl Distributor {
@@ -97,6 +102,7 @@ impl Distributor {
             max_children,
             root,
             session: watch::channel(None).0,
+            last_host_epoch: AtomicU64::new(0),
         }
     }
 
@@ -122,17 +128,32 @@ impl Distributor {
             if slot.as_ref().is_some_and(|old| old.header == header) {
                 return false;
             }
-            let epoch = slot
-                .as_ref()
-                .map_or(boot_epoch, |old| old.epoch.wrapping_add(1));
+            // Header changes are serialized by the watch channel's write lock.
+            let epoch = match self.last_host_epoch.load(Ordering::Relaxed) {
+                0 => boot_epoch.max(1),
+                previous => previous.wrapping_add(1).max(1),
+            };
+            self.last_host_epoch.store(epoch, Ordering::Relaxed);
             *slot = Some(StreamSession {
                 root: self.root,
-                epoch: epoch.max(1),
+                epoch,
                 header,
             });
             true
         });
         Ok(())
+    }
+
+    pub fn end_session(&self) {
+        self.session.send_replace(None);
+    }
+
+    pub fn epoch(&self) -> Option<u64> {
+        self.session.borrow().as_ref().map(|s| s.epoch)
+    }
+
+    pub fn capacity(&self) -> u32 {
+        self.max_children
     }
 
     fn register(&self, child: EndpointId) -> Result<ChildRegistration<'_>> {

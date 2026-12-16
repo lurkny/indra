@@ -5,11 +5,14 @@ nodes participate in a many-to-many gossip control plane, while media moves
 only along parent-to-child QUIC connections. A watcher is both a client of its
 parent and a server for its children.
 
+See [Broadcast from OBS Studio](OBS.md) for the TCP and SRT listener
+commands, encoder presets and playback checks.
+
 ## Runtime topology and node communication
 
 ```mermaid
 flowchart LR
-    input["Media input<br/>synthetic / H.264 / MPEG-TS"]
+    input["Media input<br/>synthetic / H.264 / MPEG-TS via stdin, TCP or SRT"]
     browser["Local browser<br/>hls.js or native HLS"]
 
     subgraph control["Control plane — iroh-gossip topic"]
@@ -17,7 +20,7 @@ flowchart LR
     end
 
     subgraph host["Host node — indra host"]
-        host_ingest["Ingest<br/>source + annexb + ts"]
+        host_ingest["Ingest<br/>publisher + ingest + source + annexb + ts"]
         host_dist["Distributor<br/>frame fan-out"]
         host_router["Iroh router<br/>gossip + stream + ping"]
         host_ingest -->|"Frame"| host_dist
