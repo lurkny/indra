@@ -3,7 +3,7 @@
 //! - [`Distributor`] serves the frame stream to registered children. The
 //!   source differs (a host publishes from a [`FrameSource`], a watcher
 //!   forwards from its upstream); the serving logic is the same.
-//! - [`run_upstream`] is the watcher side: subscribe to a parent, verify
+//! - [`Upstream`] is the watcher side: subscribe to a parent, verify
 //!   its frame stream, forward frames 1:1 to children.
 //!
 //! Wire shape per connection: the child opens one uni stream with a
@@ -35,7 +35,7 @@ use indra_core::stream::{FRAME_HEADER_LEN, Frame, SUBSCRIBE_LEN, Subscribe, pars
 use indra_core::stream::{StreamHeader, StreamSession};
 use iroh::{
     EndpointId,
-    endpoint::{Connection, SendStream},
+    endpoint::{Connection, RecvStream, SendStream},
 };
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
@@ -251,58 +251,89 @@ async fn forward_loop(
     }
 }
 
-/// Watcher side: subscribe to the parent's stream on a connected
-/// [`Connection`], verify each frame, forward it 1:1 to our children, and
-/// log throughput stats. Returns when the upstream ends cleanly. An idle
-/// timeout is an error; the caller treats it as parent loss.
-pub async fn run_upstream(
+/// A successful subscription. Opening it has no effect on the current
+/// distributor or playback, so an existing parent can keep streaming.
+#[derive(Debug)]
+pub struct Upstream {
     conn: Connection,
-    subscribe: Subscribe,
-    distributor: Arc<Distributor>,
-    live: Arc<LiveState>,
-) -> Result<()> {
-    let parent = conn.remote_id();
-    let (mut recv, session) = tokio::time::timeout(UPSTREAM_IDLE_TIMEOUT, async {
-        let mut send = conn.open_uni().await.context("open subscribe stream")?;
-        send.write_all(&subscribe.encode())
-            .await
-            .context("send subscribe header")?;
-        send.finish()?;
-        let mut recv = conn.accept_uni().await.context("accept data stream")?;
-        let mut length = [0; 4];
-        recv.read_exact(&mut length).await?;
-        let length = u32::from_be_bytes(length) as usize;
-        anyhow::ensure!(length <= MAX_METADATA_LEN, "oversized session metadata");
-        let mut metadata = vec![0; length];
-        recv.read_exact(&mut metadata).await?;
-        let session = StreamSession::decode(&metadata)?;
-        anyhow::ensure!(
-            session.root == subscribe.root && session.epoch != 0,
-            "invalid stream identity"
-        );
-        anyhow::ensure!(
-            subscribe.epoch == 0 || subscribe.epoch == session.epoch,
-            "stale stream epoch"
-        );
-        Ok::<_, anyhow::Error>((recv, session))
-    })
-    .await
-    .context("upstream handshake timed out")??;
-    live.set_session(session.epoch, session.header.as_ref())?;
-    let check = if session.header.is_some() {
-        PayloadCheck::None
-    } else {
-        PayloadCheck::Synthetic
-    };
-    let epoch = session.epoch;
-    distributor.session.send_if_modified(|old| {
-        if old.as_ref() == Some(&session) {
-            false
+    recv: RecvStream,
+    session: StreamSession,
+}
+
+impl Upstream {
+    pub async fn subscribe(conn: Connection, subscribe: Subscribe) -> Result<Self> {
+        let (recv, session) = tokio::time::timeout(UPSTREAM_IDLE_TIMEOUT, async {
+            let mut send = conn.open_uni().await.context("open subscribe stream")?;
+            send.write_all(&subscribe.encode())
+                .await
+                .context("send subscribe header")?;
+            send.finish()?;
+            let mut recv = conn.accept_uni().await.context("accept data stream")?;
+            let mut length = [0; 4];
+            recv.read_exact(&mut length).await?;
+            let length = u32::from_be_bytes(length) as usize;
+            anyhow::ensure!(length <= MAX_METADATA_LEN, "oversized session metadata");
+            let mut metadata = vec![0; length];
+            recv.read_exact(&mut metadata).await?;
+            let session = StreamSession::decode(&metadata)?;
+            anyhow::ensure!(
+                session.root == subscribe.root && session.epoch != 0,
+                "invalid stream identity"
+            );
+            anyhow::ensure!(
+                subscribe.epoch == 0 || subscribe.epoch == session.epoch,
+                "stale stream epoch"
+            );
+            Ok::<_, anyhow::Error>((recv, session))
+        })
+        .await
+        .context("upstream handshake timed out")??;
+        Ok(Self {
+            conn,
+            recv,
+            session,
+        })
+    }
+
+    /// Validate and install playback before retiring the old forwarding task.
+    pub fn install_playback(&self, live: &LiveState) -> Result<()> {
+        live.set_session(self.session.epoch, self.session.header.as_ref())
+    }
+
+    /// Install the session before the new parent is announced. The previous
+    /// upstream must have stopped publishing before this call.
+    pub fn start(self, distributor: Arc<Distributor>) -> tokio::task::JoinHandle<Result<()>> {
+        let Self {
+            conn,
+            recv,
+            session,
+        } = self;
+        let check = if session.header.is_some() {
+            PayloadCheck::None
         } else {
-            *old = Some(session);
-            true
-        }
-    });
+            PayloadCheck::Synthetic
+        };
+        let epoch = session.epoch;
+        distributor.session.send_if_modified(|old| {
+            if old.as_ref() == Some(&session) {
+                false
+            } else {
+                *old = Some(session);
+                true
+            }
+        });
+        tokio::spawn(run_upstream(conn, recv, distributor, epoch, check))
+    }
+}
+
+/// Forward frames until the connection ends or the parent goes idle.
+async fn run_upstream(
+    conn: Connection,
+    mut recv: RecvStream,
+    distributor: Arc<Distributor>,
+    epoch: u64,
+    check: PayloadCheck,
+) -> Result<()> {
     let mut stats = Stats::new(check);
     // Reassembly accumulator: each chunk copies in once. Peel, decode, and
     // forward after that are allocation-free.
@@ -335,7 +366,7 @@ pub async fn run_upstream(
         }
     }
     anyhow::ensure!(buf.is_empty(), "upstream ended within a frame");
-    stats.report_final(parent);
+    stats.report_final(conn.remote_id());
     Ok(())
 }
 
@@ -466,6 +497,17 @@ impl Stats {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_endpoint() -> Result<iroh::Endpoint> {
+    Ok(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .alpns(vec![indra_core::STREAM_ALPN.to_vec()])
+        .bind()
+        .await?)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use indra_core::stream::{FrameError, MAX_FRAME_LEN};
@@ -512,17 +554,8 @@ mod tests {
     }
 
     async fn connections() -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
-        async fn endpoint() -> Result<iroh::Endpoint> {
-            Ok(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .relay_mode(iroh::RelayMode::Disabled)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")?
-                .alpns(vec![indra_core::STREAM_ALPN.to_vec()])
-                .bind()
-                .await?)
-        }
-        let server = endpoint().await?;
-        let client = endpoint().await?;
+        let server = test_endpoint().await?;
+        let client = test_endpoint().await?;
         let (client_conn, server_conn) =
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 tokio::try_join!(
@@ -558,15 +591,17 @@ mod tests {
         let watcher = Arc::new(Distributor::new(server.id(), 0));
         let mut frames = watcher.subscribe();
         let mut metadata = watcher.session.subscribe();
-        let upstream = tokio::spawn(run_upstream(
+        let upstream = Upstream::subscribe(
             client_conn,
             Subscribe {
                 root: server.id(),
                 epoch: 0,
             },
-            watcher,
-            LiveState::new(),
-        ));
+        )
+        .await?;
+        assert!(watcher.session.borrow().is_none());
+        upstream.install_playback(&LiveState::new())?;
+        let upstream = upstream.start(watcher);
         let session = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             metadata.wait_for(Option::is_some),
@@ -635,14 +670,12 @@ mod tests {
     async fn stalled_upstream_handshake_times_out() -> Result<()> {
         let (server, client, server_conn, client_conn) = connections().await?;
         tokio::time::pause();
-        let upstream = tokio::spawn(run_upstream(
+        let upstream = tokio::spawn(Upstream::subscribe(
             client_conn,
             Subscribe {
                 root: server.id(),
                 epoch: 0,
             },
-            Arc::new(Distributor::new(server.id(), 0)),
-            LiveState::new(),
         ));
         let mut request = server_conn.accept_uni().await?;
         request.read_exact(&mut [0; SUBSCRIBE_LEN]).await?;
