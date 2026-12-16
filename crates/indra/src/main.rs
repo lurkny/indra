@@ -71,7 +71,7 @@ enum Command {
         /// Maximum number of children to serve.
         #[arg(long, default_value_t = 8)]
         capacity: u32,
-        /// Accept MPEG-TS from one encoder at tcp://IP:PORT.
+        /// Accept MPEG-TS from one encoder at tcp://IP:PORT or srt://IP:PORT.
         #[arg(long, conflicts_with = "source")]
         listen: Option<publisher::ListenAddr>,
         /// Disable relays for local or LAN broadcasts.
