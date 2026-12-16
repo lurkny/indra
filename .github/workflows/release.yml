@@ -1,0 +1,81 @@
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+  # Exercise packaging on both runners when the workflow itself changes.
+  push:
+    branches: [main]
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: indra-linux-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: indra-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build the release commit
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          cargo +stable build --release --locked --target ${{ matrix.target }} -p indra
+
+      - name: Smoke test and package Linux executable
+        if: runner.os == 'Linux'
+        working-directory: target/${{ matrix.target }}/release
+        run: |
+          ./indra --help
+          tar -czf ${{ matrix.asset }} indra
+
+      - name: Smoke test and stage Windows executable
+        if: runner.os == 'Windows'
+        working-directory: target/${{ matrix.target }}/release
+        run: |
+          ./indra.exe --help
+          Copy-Item indra.exe ${{ matrix.asset }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attach binaries and checksums
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Upload assets to the published release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum indra-linux-x86_64.tar.gz indra-windows-x86_64.exe > indra-SHA256SUMS.txt
+          gh release upload -- "$TAG" indra-linux-x86_64.tar.gz indra-windows-x86_64.exe indra-SHA256SUMS.txt
