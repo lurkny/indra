@@ -55,6 +55,10 @@ impl Ingest {
         }
     }
 
+    pub fn video_frames(&self) -> u64 {
+        self.video.seq
+    }
+
     pub fn feed(&mut self, bytes: &[u8], distributor: &Distributor) -> Result<()> {
         if let Some(transport) = &mut self.transport {
             for pes in transport.demux.feed(bytes) {
