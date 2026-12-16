@@ -31,7 +31,7 @@ struct Transport {
     demux: ts::TsDemuxer,
     audio: ts::AdtsSplitter,
     audio_seq: u64,
-    audio_origin: Option<u64>,
+    audio_origin_90k: u64,
     audio_samples: u64,
     latest_pts: Option<u64>,
 }
@@ -154,20 +154,26 @@ impl Transport {
                 if !self.audio.has_pending_frame()
                     && let Some(pts) = pts
                 {
-                    self.audio_origin = Some(pts);
+                    self.audio_origin_90k = pts;
                     self.audio_samples = 0;
                 }
-                let frames = self.audio.feed(&pes.data);
-                if let Some(config) = self.audio.take_codec_change() {
-                    video.audio = Some(config);
-                    video.configure(distributor)?;
-                }
-                let Some(config) = &video.audio else {
-                    return Ok(());
-                };
-                for payload in frames {
-                    let timestamp_ms = self.audio_origin.unwrap_or(0) / 90
-                        + self.audio_samples * 1000 / u64::from(config.sample_rate);
+                for event in self.audio.feed(&pes.data) {
+                    let payload = match event {
+                        ts::AdtsEvent::Config(config) => {
+                            // Account for samples already emitted at the previous
+                            // rate before starting the next sample clock.
+                            if let Some(old) = &video.audio {
+                                self.audio_origin_90k = self.audio_pts(old.sample_rate);
+                                self.audio_samples = 0;
+                            }
+                            video.audio = Some(config);
+                            video.configure(distributor)?;
+                            continue;
+                        }
+                        ts::AdtsEvent::Frame(payload) => payload,
+                    };
+                    let config = video.audio.as_ref().expect("ADTS config precedes frames");
+                    let timestamp_ms = self.audio_pts(config.sample_rate) / 90;
                     distributor.publish(&Frame {
                         seq: self.audio_seq,
                         timestamp_ms,
@@ -180,6 +186,10 @@ impl Transport {
             }
         }
         Ok(())
+    }
+
+    fn audio_pts(&self, sample_rate: u32) -> u64 {
+        self.audio_origin_90k + self.audio_samples * 90_000 / u64::from(sample_rate)
     }
 
     /// Choose the nearest 33-bit PTS epoch, preserving interleaved A/V offsets.
@@ -294,6 +304,46 @@ mod tests {
                 .timestamp_ms,
             1033
         );
+    }
+
+    #[test]
+    fn audio_rate_changes_within_one_pes_preserve_epochs_and_timing() {
+        let root = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let distributor = Distributor::new(root, 1);
+        let mut ingest = Ingest::new(Format::TransportStream, 30);
+        ingest
+            .video
+            .feed(&video_input(), None, &distributor)
+            .unwrap();
+        let mut frames = distributor.subscribe();
+        // Stereo AAC-LC, alternating between 48 kHz and 44.1 kHz.
+        let data = Bytes::from_static(&[
+            0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 1, 0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 2,
+            0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 3,
+        ]);
+        ingest
+            .transport
+            .as_mut()
+            .unwrap()
+            .pes(
+                ts::PesPayload {
+                    stream: ts::PesStream::Audio,
+                    pts_90k: Some(90_000),
+                    data,
+                },
+                &mut ingest.video,
+                &distributor,
+            )
+            .unwrap();
+        let mut epochs = Vec::new();
+        for (index, timestamp) in [1000, 1021, 1044].into_iter().enumerate() {
+            let (epoch, wire) = frames.try_recv().unwrap();
+            let frame = Frame::decode(wire).unwrap();
+            assert_eq!(frame.payload.as_ref(), &[index as u8 + 1]);
+            assert_eq!(frame.timestamp_ms, timestamp);
+            epochs.push(epoch);
+        }
+        assert_eq!(epochs, [epochs[0], epochs[0] + 1, epochs[0] + 2]);
     }
 
     #[test]
