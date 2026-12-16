@@ -240,7 +240,14 @@ async fn host(
     let driver = if let Some(listener) = listener {
         let distributor = distributor.clone();
         tokio::spawn(async move {
-            if let Err(err) = publisher::run(listener, distributor, fps).await {
+            if let Err(err) = publisher::run(
+                listener,
+                distributor,
+                fps,
+                tokio::sync::watch::Sender::new(publisher::Phase::Waiting),
+            )
+            .await
+            {
                 warn!("publisher listener ended: {err:#}");
             }
         })
