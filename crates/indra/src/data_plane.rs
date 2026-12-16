@@ -288,11 +288,10 @@ pub async fn run_upstream(
     })
     .await
     .context("upstream handshake timed out")??;
-    let check = if let Some(header) = &session.header {
-        live.set_session(session.epoch, header.clone())?;
+    live.set_session(session.epoch, session.header.as_ref())?;
+    let check = if session.header.is_some() {
         PayloadCheck::None
     } else {
-        live.clear(session.epoch);
         PayloadCheck::Synthetic
     };
     let epoch = session.epoch;
