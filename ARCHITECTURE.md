@@ -181,6 +181,12 @@ on every subscription, including late joins. Epoch zero in a request means
 The host changes its epoch on restart or codec changes. Forwarders end old
 subscriptions on an epoch change and propagate the new session after reconnecting.
 
+During an opportunistic switch, the watcher continues forwarding from its
+current parent while it subscribes to the candidate. It rechecks the route
+and validates the session before retiring the old upstream. A rejected
+candidate leaves the current parent and playback intact. An accepted
+subscription in the same epoch preserves the playback timeline.
+
 Playback uses source timestamps for video and the AAC sample rate as the audio
 track timescale. Both tracks share the first IDR timestamp as their origin.
 Missing frames or clock resets discard incomplete segments and wait for an IDR,

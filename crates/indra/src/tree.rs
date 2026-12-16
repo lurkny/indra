@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use indra_core::{
     STREAM_ALPN,
@@ -20,13 +21,13 @@ use indra_core::{
     stream::Subscribe,
     tree::{CandidateTable, ORPHAN_DEPTH},
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_gossip::api::GossipSender;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{info, warn};
 
 use crate::{
-    data_plane::{Distributor, run_upstream},
+    data_plane::{Distributor, Upstream},
     web::LiveState,
 };
 
@@ -80,6 +81,28 @@ pub async fn broadcast_control(sender: &GossipSender, message: &ControlMessage) 
     }
 }
 
+/// Only a subscribed parent contributes to announcements and topology.
+struct Parent {
+    id: EndpointId,
+    depth: Option<u32>,
+    upstream: JoinHandle<Result<()>>,
+}
+
+/// A dial and subscription may run alongside an existing parent.
+struct PendingParent {
+    id: EndpointId,
+    initial: bool,
+    attempt: JoinHandle<Result<Upstream>>,
+}
+
+// Await handles by reference so another select branch cannot cancel the task.
+async fn wait_for_task<T>(task: Option<&mut JoinHandle<T>>) -> Result<T> {
+    match task {
+        Some(handle) => handle.await.context("parent task failed"),
+        None => std::future::pending().await,
+    }
+}
+
 /// The watcher's tree state machine.
 pub struct TreeNode {
     endpoint: Endpoint,
@@ -93,13 +116,22 @@ pub struct TreeNode {
     pinned: Option<EndpointAddr>,
     /// Initial connect target when not pinned: the host ticket.
     initial_addr: EndpointAddr,
-    parent: Option<EndpointId>,
-    /// Last known depth. Announced as [`ORPHAN_DEPTH`] while parentless.
-    depth: Option<u32>,
-    upstream: Option<JoinHandle<()>>,
+    parent: Option<Parent>,
+    pending: Option<PendingParent>,
     /// Local playback state initialized by the subscription handshake.
     live: Arc<LiveState>,
     heartbeat_nonce: HeartbeatNonce,
+}
+
+impl Drop for TreeNode {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.attempt.abort();
+        }
+        if let Some(parent) = &self.parent {
+            parent.upstream.abort();
+        }
+    }
 }
 
 impl TreeNode {
@@ -124,15 +156,14 @@ impl TreeNode {
             pinned,
             initial_addr,
             parent: None,
-            depth: None,
-            upstream: None,
+            pending: None,
             live,
             heartbeat_nonce,
         }
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<ControlMessage>) {
-        self.connect_initial().await;
+        self.connect_initial();
         let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
         loop {
             tokio::select! {
@@ -143,62 +174,110 @@ impl TreeNode {
                     }
                 }
                 _ = tick.tick() => self.on_tick().await,
-                () = async {
-                    match self.upstream.as_mut() {
-                        Some(handle) => {
-                            let _ = handle.await;
-                        }
-                        None => std::future::pending().await,
+                result = wait_for_task(self.pending.as_mut().map(|p| &mut p.attempt)) => {
+                    self.finish_subscription(result.flatten()).await;
+                }
+                result = wait_for_task(self.parent.as_mut().map(|p| &mut p.upstream)) => {
+                    if let Err(err) = result.flatten() {
+                        warn!("upstream ended with error: {err:#}");
                     }
-                } => {
-                    self.upstream = None;
                     self.on_upstream_ended().await;
                 }
             }
         }
     }
 
-    /// Connect to the pinned parent, or to the host ticket if not pinned.
-    async fn connect_initial(&mut self) {
-        let target = self
-            .pinned
-            .clone()
-            .unwrap_or_else(|| self.initial_addr.clone());
-        match self.endpoint.connect(target.clone(), STREAM_ALPN).await {
-            Ok(conn) => {
-                self.parent = Some(target.id);
-                // A pinned parent has no candidate entry, so its depth stays
-                // unknown until its first Announce. The host is depth 0, so
-                // the unpinned initial guess is 1.
-                self.depth = if self.pinned.is_some() { None } else { Some(1) };
-                info!(parent = %target.id, pinned = self.pinned.is_some(), "connected to initial parent");
-                self.spawn_upstream(conn);
-                self.announce_now().await;
-            }
-            Err(err) => {
-                warn!(parent = %target.id, "failed to connect to initial parent: {err:#}");
-            }
-        }
+    fn connect_initial(&mut self) {
+        let target = self.pinned.as_ref().unwrap_or(&self.initial_addr).clone();
+        self.start_subscription(target, true);
     }
 
-    fn spawn_upstream(&mut self, conn: Connection) {
-        let distributor = self.distributor.clone();
-        let live = self.live.clone();
+    fn start_subscription(&mut self, target: EndpointAddr, initial: bool) {
+        debug_assert!(self.pending.is_none());
+        let endpoint = self.endpoint.clone();
         let subscribe = Subscribe {
             root: self.root,
             epoch: 0,
         };
-        self.upstream = Some(tokio::spawn(async move {
-            if let Err(err) = run_upstream(conn, subscribe, distributor, live).await {
-                warn!("upstream ended with error: {err:#}");
+        self.pending = Some(PendingParent {
+            id: target.id,
+            initial,
+            attempt: tokio::spawn(async move {
+                let conn = endpoint.connect(target, STREAM_ALPN).await?;
+                Upstream::subscribe(conn, subscribe).await
+            }),
+        });
+    }
+
+    fn on_rejected(&mut self, id: EndpointId, err: anyhow::Error) {
+        warn!(parent = %id, "parent subscription failed: {err:#}");
+        self.table.remove(&id);
+    }
+
+    async fn finish_subscription(&mut self, result: Result<Upstream>) {
+        let pending = self.pending.take().expect("a subscription just completed");
+        let id = pending.id;
+        let upstream = match result {
+            Ok(upstream) => upstream,
+            Err(err) => return self.on_rejected(id, err),
+        };
+        let depth = if pending.initial {
+            // A pinned parent's depth may be unknown until its first announcement.
+            if self.pinned.is_some() {
+                self.table.get(&id).and_then(|c| c.depth.checked_add(1))
+            } else {
+                Some(1)
             }
-        }));
+        } else {
+            // During a handshake, gossip may change our ancestry or the
+            // preferred route. Capacity already includes our reservation.
+            let Some(candidate) = self.table.get(&id) else {
+                return;
+            };
+            let Some(depth) = candidate.depth.checked_add(1) else {
+                return;
+            };
+            if self
+                .parent
+                .as_ref()
+                .and_then(|p| p.depth)
+                .is_some_and(|current| depth >= current)
+                || self.distributor.child_ids().contains(&id)
+                || self.table.creates_cycle(candidate, &self.self_id)
+            {
+                return;
+            }
+            Some(depth)
+        };
+        if let Err(err) = upstream.install_playback(&self.live) {
+            self.on_rejected(id, err);
+            return;
+        }
+
+        // All fallible setup is complete. Stop the previous publisher before
+        // making the new session visible to the distributor.
+        if let Some(old) = self.parent.take() {
+            old.upstream.abort();
+            let _ = old.upstream.await;
+        }
+        self.parent = Some(Parent {
+            id,
+            depth,
+            upstream: upstream.start(self.distributor.clone()),
+        });
+        if pending.initial {
+            info!(parent = %id, pinned = self.pinned.is_some(), "connected to initial parent");
+        } else {
+            info!(parent = %id, ?depth, "re-parented");
+        }
+        self.announce_now().await;
     }
 
     async fn on_upstream_ended(&mut self) {
-        let Some(lost) = self.parent.take() else {
+        let Some(parent) = self.parent.take() else {
             return;
         };
+        let lost = parent.id;
         info!(%lost, "parent lost");
         let grandparent = self.table.get(&lost).and_then(|c| c.parent);
         self.broadcast(&ControlMessage::ParentDown {
@@ -207,11 +286,9 @@ impl TreeNode {
         })
         .await;
         self.announce_now().await;
-        if self.pinned.is_none() {
-            //skip candidates at or below our last known depth.
-            let max_depth = self.depth.unwrap_or(ORPHAN_DEPTH);
-            self.try_select_and_connect(max_depth, grandparent, false)
-                .await;
+        if self.pinned.is_none() && self.pending.is_none() {
+            // Skip candidates at or below our last known depth.
+            self.try_select_and_connect(parent.depth.unwrap_or(ORPHAN_DEPTH), grandparent);
         }
     }
 
@@ -231,61 +308,33 @@ impl TreeNode {
             warn!("gossip join_peers failed: {err}");
         }
 
-        if self.pinned.is_some() {
-            if self.upstream.is_none() {
-                self.connect_initial().await;
+        if self.pending.is_none() {
+            if let Some(parent) = &self.parent {
+                if self.pinned.is_none()
+                    && let Some(depth) = parent.depth
+                    && depth >= 2
+                {
+                    // Switch only if the new parent is strictly closer to the root.
+                    self.try_select_and_connect(depth - 1, None);
+                }
+            } else if self.pinned.is_some() {
+                self.connect_initial();
+            } else {
+                self.try_select_and_connect(ORPHAN_DEPTH, None);
             }
-        } else if self.parent.is_none() {
-            // Orphan: any non-orphan candidate will do.
-            self.try_select_and_connect(ORPHAN_DEPTH, None, false).await;
-        } else if let Some(depth) = self.depth
-            && depth >= 2
-        {
-            // Opportunistic re-parenting: switch only to a candidate that is
-            // strictly closer to the root than the current parent
-            // (candidate.depth < depth - 1).
-            self.try_select_and_connect(depth - 1, None, true).await;
         }
-
         self.announce_now().await;
     }
 
-    /// Select a candidate and connect to it. If the dial fails, drop the
-    /// candidate from the table; it comes back with its next Announce if it
-    /// is alive.
-    async fn try_select_and_connect(
-        &mut self,
-        max_depth: u32,
-        preferred: Option<EndpointId>,
-        opportunistic: bool,
-    ) {
+    fn try_select_and_connect(&mut self, max_depth: u32, preferred: Option<EndpointId>) {
         let mut exclude: HashSet<EndpointId> = self.distributor.child_ids().into_iter().collect();
-        exclude.extend(self.parent);
-        let Some(candidate_id) =
+        exclude.extend(self.parent.as_ref().map(|p| p.id));
+        if let Some(id) =
             self.table
                 .select_parent(&self.self_id, max_depth, &exclude, preferred.as_ref())
-        else {
-            return;
-        };
-        let candidate_depth = self.table.get(&candidate_id).map(|c| c.depth);
-        info!(%candidate_id, ?candidate_depth, opportunistic, "selected parent candidate");
-
-        match self.endpoint.connect(candidate_id, STREAM_ALPN).await {
-            Ok(conn) => {
-                if let Some(old) = self.upstream.take() {
-                    old.abort();
-                    let _ = old.await;
-                }
-                self.parent = Some(candidate_id);
-                self.depth = candidate_depth.map(|d| d + 1);
-                info!(parent = %candidate_id, depth = ?self.depth, opportunistic, "re-parented");
-                self.spawn_upstream(conn);
-                self.announce_now().await;
-            }
-            Err(err) => {
-                warn!(%candidate_id, "failed to connect to candidate: {err:#}");
-                self.table.remove(&candidate_id);
-            }
+        {
+            info!(parent = %id, "selected parent candidate");
+            self.start_subscription(id.into(), false);
         }
     }
 
@@ -305,11 +354,14 @@ impl TreeNode {
                     .upsert(endpoint_id, capacity, depth, parent, Instant::now());
                 // Track the parent's depth so ours stays correct as the tree
                 // re-forms above us.
-                if self.parent == Some(endpoint_id) && depth < ORPHAN_DEPTH {
+                if let Some(parent) = &mut self.parent
+                    && parent.id == endpoint_id
+                    && depth < ORPHAN_DEPTH
+                {
                     let new_depth = depth + 1;
-                    if self.depth != Some(new_depth) {
-                        info!(parent = %endpoint_id, old = ?self.depth, new = new_depth, "depth updated from parent announce");
-                        self.depth = Some(new_depth);
+                    if parent.depth != Some(new_depth) {
+                        info!(parent = %endpoint_id, old = ?parent.depth, new = new_depth, "depth updated from parent announce");
+                        parent.depth = Some(new_depth);
                     }
                 }
             }
@@ -323,22 +375,27 @@ impl TreeNode {
         }
     }
 
-    /// Broadcast our current state. Parentless nodes announce
+    /// Only advertise the active parent. Parentless nodes announce
     /// [`ORPHAN_DEPTH`] so nobody selects them.
-    async fn announce_now(&mut self) {
-        let depth = match self.parent {
-            Some(_) => self.depth.unwrap_or(ORPHAN_DEPTH),
-            None => ORPHAN_DEPTH,
-        };
+    fn announcement(&mut self) -> ControlMessage {
+        let depth = self
+            .parent
+            .as_ref()
+            .and_then(|p| p.depth)
+            .unwrap_or(ORPHAN_DEPTH);
         let heartbeat_nonce = self.heartbeat_nonce.take();
-        self.broadcast(&ControlMessage::Announce {
+        ControlMessage::Announce {
             endpoint_id: self.self_id,
             capacity: self.distributor.available(),
             depth,
-            parent: self.parent,
+            parent: self.parent.as_ref().map(|p| p.id),
             heartbeat_nonce,
-        })
-        .await;
+        }
+    }
+
+    async fn announce_now(&mut self) {
+        let message = self.announcement();
+        self.broadcast(&message).await;
     }
 
     async fn broadcast(&self, message: &ControlMessage) {
@@ -349,6 +406,127 @@ impl TreeNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_plane::test_endpoint;
+    use indra_core::stream::{Frame, SUBSCRIBE_LEN, Stream, StreamSession};
+    use iroh::endpoint::{Connection, SendStream};
+    use iroh_gossip::{net::Gossip, proto::TopicId};
+
+    async fn accept_subscription(server: &Endpoint, root: EndpointId) -> Result<Connection> {
+        let conn = server.accept().await.context("endpoint closed")?.await?;
+        let mut request = conn.accept_uni().await?;
+        let mut buf = [0; SUBSCRIBE_LEN];
+        request.read_exact(&mut buf).await?;
+        assert_eq!(Subscribe::decode(&buf)?.root, root);
+        Ok(conn)
+    }
+
+    async fn respond(conn: &Connection, root: EndpointId) -> Result<SendStream> {
+        let session = StreamSession {
+            root,
+            epoch: 42,
+            header: None,
+        }
+        .encode()?;
+        let mut send = conn.open_uni().await?;
+        send.write_all(&(session.len() as u32).to_be_bytes())
+            .await?;
+        send.write_all(&session).await?;
+        Ok(send)
+    }
+
+    async fn complete(node: &mut TreeNode) {
+        let result = wait_for_task(node.pending.as_mut().map(|p| &mut p.attempt)).await;
+        node.finish_subscription(result.flatten()).await;
+    }
+
+    fn assert_parent(node: &mut TreeNode, expected: Option<EndpointId>, hops: u32) {
+        assert!(
+            matches!(node.announcement(), ControlMessage::Announce {parent, depth, ..}
+            if parent == expected && depth == hops)
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_keeps_forwarding_until_a_replacement_is_accepted() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let watcher = test_endpoint().await?;
+            let old = test_endpoint().await?;
+            let rejected = test_endpoint().await?;
+            let host = test_endpoint().await?;
+            let root = host.id();
+            let gossip = Gossip::builder().spawn(watcher.clone());
+            let topic = TopicId::from_bytes(control::control_topic(&root));
+            let (sender, _receiver) = gossip.subscribe(topic, vec![]).await?.split();
+            let distributor = Arc::new(Distributor::new(root, 1));
+            let mut frames = distributor.subscribe();
+            let mut node = TreeNode::new(
+                watcher,
+                sender,
+                distributor,
+                root,
+                host.addr(),
+                None,
+                LiveState::new(),
+            );
+
+            node.table.upsert(old.id(), 1, 2, None, Instant::now());
+            node.start_subscription(old.addr(), false);
+            let original = accept_subscription(&old, root).await?;
+            assert_parent(&mut node, None, ORPHAN_DEPTH);
+            let mut original_stream = respond(&original, root).await?;
+            complete(&mut node).await;
+            assert_parent(&mut node, Some(old.id()), 3);
+
+            node.table
+                .upsert(rejected.id(), 1, 1, Some(root), Instant::now());
+            node.start_subscription(rejected.addr(), false);
+            let bad = accept_subscription(&rejected, root).await?;
+            let frame = |seq| {
+                Frame {
+                    seq,
+                    timestamp_ms: seq * 100,
+                    stream: Stream::Video,
+                    payload: crate::source::synthetic_payload(seq, 8),
+                }
+                .encode()
+            };
+            original_stream.write_all(&frame(0)).await?;
+            assert_eq!(frames.recv().await?, (42, frame(0)));
+            assert_parent(&mut node, Some(old.id()), 3);
+            // The dial succeeded but the candidate returned the wrong root.
+            let _response = respond(&bad, rejected.id()).await?;
+            complete(&mut node).await;
+            assert!(node.table.get(&rejected.id()).is_none());
+            assert_parent(&mut node, Some(old.id()), 3);
+            original_stream.write_all(&frame(1)).await?;
+            assert_eq!(frames.recv().await?, (42, frame(1)));
+
+            // A candidate that became our descendant during the handshake
+            // must be discarded even if its subscription is valid.
+            let stale = test_endpoint().await?;
+            node.table
+                .upsert(stale.id(), 1, 1, Some(root), Instant::now());
+            node.start_subscription(stale.addr(), false);
+            let descendant = accept_subscription(&stale, root).await?;
+            node.table
+                .upsert(stale.id(), 1, 1, Some(node.self_id), Instant::now());
+            let _obsolete = respond(&descendant, root).await?;
+            complete(&mut node).await;
+            assert_parent(&mut node, Some(old.id()), 3);
+
+            node.table.upsert(root, 1, 0, None, Instant::now());
+            node.start_subscription(host.addr(), false);
+            let replacement = accept_subscription(&host, root).await?;
+            let mut replacement_stream = respond(&replacement, root).await?;
+            complete(&mut node).await;
+            assert_parent(&mut node, Some(root), 1);
+            replacement_stream.write_all(&frame(2)).await?;
+            assert_eq!(frames.recv().await?, (42, frame(2)));
+            original.closed().await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[test]
     fn heartbeat_nonce_changes_on_each_take() {
