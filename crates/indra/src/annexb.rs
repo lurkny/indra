@@ -105,6 +105,17 @@ pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     EbspBitReader::new(nal.get(1..)?).read_ue()
 }
 
+#[derive(Debug, Default)]
+enum AuPhase {
+    #[default]
+    Seeking,
+    Prefix,
+    /// Non-slice NALs after a slice may prefix the next access unit.
+    Slices {
+        tail_start: Option<usize>,
+    },
+}
+
 /// Incremental Annex B AU splitter for live streams (e.g. stdin ingest).
 ///
 /// Feed byte chunks with [`AuSplitter::feed`]. A complete AU is emitted when
@@ -114,15 +125,11 @@ pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
 pub struct AuSplitter {
     /// Unprocessed bytes (current AU in progress + scanning tail).
     buf: BytesMut,
-    /// Where the current AU starts; `None` before the first start code.
-    au_start: Option<usize>,
+    phase: AuPhase,
     /// Resume position for start-code scanning. Advances only past fully
     /// processed start codes, so codes are never classified twice and split
     /// codes are re-found when complete.
     scan_from: usize,
-    /// Whether the current AU contains a slice (i.e. is a real AU).
-    has_slices: bool,
-    tail_start: Option<usize>,
     overflowed: bool,
 }
 
@@ -141,9 +148,9 @@ impl AuSplitter {
             return Vec::new();
         }
         self.buf.extend_from_slice(chunk);
-        let mut emitted_ranges = Vec::new();
+        let mut emitted = Vec::new();
 
-        while let Some((sc_off, sc_len)) = find_start_code(&self.buf, self.scan_from) {
+        while let Some((mut sc_off, sc_len)) = find_start_code(&self.buf, self.scan_from) {
             // Classification needs at least the NAL header byte; slice NALs
             // need a few more for first_mb_in_slice. Wait for more data.
             let Some(&header) = self.buf.get(sc_off + sc_len) else {
@@ -162,58 +169,42 @@ impl AuSplitter {
                 _ => false,
             };
 
-            match self.au_start {
-                None => self.au_start = Some(sc_off),
-                Some(au_start) if starts_new && self.has_slices => {
-                    let cut = self.tail_start.take().unwrap_or(sc_off);
-                    emitted_ranges.push(au_start..cut);
-                    self.au_start = Some(cut);
-                    self.has_slices = false;
+            // Keep the AU at offset zero. Discard junk before saving any
+            // offsets, and rebase the current start code on every cut.
+            match self.phase {
+                AuPhase::Seeking => {
+                    self.buf.advance(sc_off);
+                    sc_off = 0;
+                    self.phase = AuPhase::Prefix;
+                }
+                AuPhase::Slices { tail_start } if starts_new => {
+                    let cut = tail_start.unwrap_or(sc_off);
+                    emitted.push(self.buf.split_to(cut).freeze());
+                    sc_off -= cut;
+                    self.phase = AuPhase::Prefix;
                 }
                 _ => {}
             }
-            if nal_type == NAL_SLICE_IDR || nal_type == NAL_SLICE_NON_IDR {
-                self.has_slices = true;
-                self.tail_start = None;
-            } else if nal_type != NAL_AUD && self.has_slices && self.tail_start.is_none() {
-                self.tail_start = Some(sc_off);
+            if matches!(nal_type, NAL_SLICE_IDR | NAL_SLICE_NON_IDR) {
+                self.phase = AuPhase::Slices { tail_start: None };
+            } else if let AuPhase::Slices { tail_start } = &mut self.phase {
+                tail_start.get_or_insert(sc_off);
             }
             self.scan_from = sc_off + sc_len;
-        }
-
-        // Materialize the completed AUs (zero-copy slices of the buffer),
-        // then drain the processed prefix.
-        let mut emitted = Vec::with_capacity(emitted_ranges.len());
-        let mut consumed = 0;
-        for range in emitted_ranges {
-            let au = self.buf.split_to(range.end - consumed).freeze();
-            emitted.push(au.slice(range.start - consumed..));
-            consumed = range.end;
-        }
-        self.tail_start = self.tail_start.map(|start| start - consumed);
-        self.scan_from -= consumed;
-        self.au_start = self.au_start.map(|start| start - consumed);
-        if let Some(au_start) = self.au_start.filter(|s| *s > 0) {
-            self.buf.advance(au_start);
-            self.scan_from -= au_start;
-            self.au_start = Some(0);
         }
         emitted
     }
 
-    /// Flushes the final AU at end of stream. Call on EOF. Do not use the
-    /// splitter afterwards.
+    /// Flushes the final AU at end of stream, dropping any trailing prefix.
     pub fn finish(&mut self) -> Vec<Bytes> {
-        let mut emitted = Vec::new();
-        if self.has_slices
-            && let Some(au_start) = self.au_start
-        {
-            let end = self.tail_start.unwrap_or(self.buf.len());
-            let tail = self.buf.split_to(end).freeze().slice(au_start..);
-            info!(bytes = tail.len(), "flushing final AU at source EOF");
-            emitted.push(tail);
-        }
-        emitted
+        let mut buf = self.buf.split();
+        self.scan_from = 0;
+        let AuPhase::Slices { tail_start } = std::mem::take(&mut self.phase) else {
+            return Vec::new();
+        };
+        buf.truncate(tail_start.unwrap_or(buf.len()));
+        info!(bytes = buf.len(), "flushing final AU at source EOF");
+        vec![buf.freeze()]
     }
 }
 
@@ -658,6 +649,24 @@ mod tests {
             &emitted[0][..],
             &stream[4..stream.len() - slice(0, false).len()]
         );
+    }
+
+    #[test]
+    fn prefix_before_slices_does_not_shift_trailing_parameter_sets() {
+        let first = slice(0, true);
+        let mut second = nal(NAL_SPS, &[0xaa]);
+        second.extend(nal(NAL_PPS, &[0xbb]));
+        second.extend(slice(0, false));
+        let input = [&[0xde, 0xad, 0xbe, 0xef][..], &first, &second].concat();
+        for split in 0..=input.len() {
+            let mut splitter = AuSplitter::new();
+            let mut frames = splitter.feed(&input[..split]);
+            frames.extend(splitter.feed(&input[split..]));
+            frames.extend(splitter.finish());
+            assert_eq!(frames.len(), 2, "split at {split}");
+            assert_eq!(frames[0], first, "split at {split}");
+            assert_eq!(frames[1], second, "split at {split}");
+        }
     }
 
     #[test]

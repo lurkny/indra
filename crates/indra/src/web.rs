@@ -53,14 +53,77 @@ pub struct LiveState {
     inner: Mutex<LiveInner>,
 }
 
+struct VideoConfig {
+    header: StreamHeader,
+    init: Bytes,
+}
+
+impl VideoConfig {
+    fn new(header: &StreamHeader) -> Result<Self> {
+        header.validate()?;
+        crate::annexb::warn_if_browser_incompatible(&header.sps);
+        let dims = parse_sps_dimensions(&header.sps).context("invalid SPS dimensions")?;
+        anyhow::ensure!(
+            dims.0 > 0 && dims.1 > 0 && dims.0 <= u16::MAX.into() && dims.1 <= u16::MAX.into(),
+            "unsupported video dimensions"
+        );
+        let audio = header.audio.as_ref().map(|a| AudioTrackInfo {
+            asc: &a.asc,
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+        });
+        let init = fmp4::init_segment(&header.sps, &header.pps, dims.0, dims.1, audio)?;
+        Ok(Self {
+            header: header.clone(),
+            init,
+        })
+    }
+}
+
+#[derive(Default)]
+enum Playback {
+    #[default]
+    Unconfigured,
+    Synthetic,
+    WaitingForKeyframe(VideoConfig),
+    Active {
+        config: VideoConfig,
+        origin_ms: u64,
+    },
+}
+
+impl Playback {
+    fn config(&self) -> Option<&VideoConfig> {
+        match self {
+            Self::WaitingForKeyframe(config) | Self::Active { config, .. } => Some(config),
+            Self::Unconfigured | Self::Synthetic => None,
+        }
+    }
+
+    fn origin_ms(&self) -> Option<u64> {
+        match self {
+            Self::Active { origin_ms, .. } => Some(*origin_ms),
+            _ => None,
+        }
+    }
+
+    fn start_at_keyframe(&mut self, ts_ms: u64) {
+        *self = match std::mem::take(self) {
+            Self::WaitingForKeyframe(config) => Self::Active {
+                config,
+                origin_ms: ts_ms,
+            },
+            other => other,
+        };
+    }
+}
+
 #[derive(Default)]
 struct LiveInner {
     epoch: u64,
     discontinuities: u64,
-    origin_ms: Option<u64>,
+    playback: Playback,
     pending_bytes: usize,
-    header: Option<StreamHeader>,
-    init: Option<Bytes>,
     /// Next audio DTS in native sample-rate ticks (1024 per AAC frame).
     audio_next_dts: u64,
     /// Last seq per stream (wire format v2: seq is per stream).
@@ -82,48 +145,28 @@ impl LiveState {
     }
 
     /// Installs validated configuration, resetting playback on an epoch change.
-    pub fn set_session(&self, epoch: u64, header: StreamHeader) -> Result<()> {
-        header.validate()?;
-        crate::annexb::warn_if_browser_incompatible(&header.sps);
-        let dims = parse_sps_dimensions(&header.sps).context("invalid SPS dimensions")?;
-        anyhow::ensure!(
-            dims.0 > 0 && dims.1 > 0 && dims.0 <= u16::MAX.into() && dims.1 <= u16::MAX.into(),
-            "unsupported video dimensions"
-        );
-        let audio = header.audio.as_ref().map(|a| AudioTrackInfo {
-            asc: &a.asc,
-            sample_rate: a.sample_rate,
-            channels: a.channels,
-        });
-        let init = fmp4::init_segment(&header.sps, &header.pps, dims.0, dims.1, audio)?;
+    pub fn set_session(&self, epoch: u64, header: Option<&StreamHeader>) -> Result<()> {
+        let playback = match header {
+            Some(header) => Playback::WaitingForKeyframe(VideoConfig::new(header)?),
+            None => Playback::Synthetic,
+        };
         let mut inner = self.inner.lock().expect("playback lock poisoned");
-        if inner.epoch == epoch
-            && let Some(current) = &inner.header
-        {
+        if inner.epoch == epoch && !matches!(inner.playback, Playback::Unconfigured) {
             anyhow::ensure!(
-                current == &header,
+                inner.playback.config().map(|c| &c.header) == header,
                 "codec configuration changed without a new epoch"
             );
             return Ok(());
         }
         inner.reset_timeline();
         inner.epoch = epoch;
-        inner.init = Some(init);
-        inner.header = Some(header);
+        inner.playback = playback;
         Ok(())
-    }
-
-    pub fn clear(&self, epoch: u64) {
-        let mut inner = self.inner.lock().expect("playback lock poisoned");
-        inner.reset_timeline();
-        inner.epoch = epoch;
-        inner.header = None;
-        inner.init = None;
     }
 
     #[cfg(test)]
     fn set_header(&self, header: StreamHeader) -> Result<()> {
-        self.set_session(0, header)
+        self.set_session(0, Some(&header))
     }
 
     fn push_video(&self, avcc: Bytes, seq: u64, is_idr: bool, ts_ms: u64, epoch: u64) {
@@ -131,14 +174,14 @@ impl LiveState {
         if inner.epoch != epoch {
             return;
         }
-        let Some(fps) = inner.header.as_ref().map(|h| u64::from(h.fps)) else {
+        let Some(fps) = inner.playback.config().map(|c| u64::from(c.header.fps)) else {
             return;
         };
         if inner.last_seq[0].is_some_and(|last| seq <= last) {
             return;
         }
         let gap = inner.last_seq[0].is_some_and(|last| last.checked_add(1) != Some(seq));
-        let invalid_clock = inner.origin_ms.is_some_and(|origin| {
+        let invalid_clock = inner.playback.origin_ms().is_some_and(|origin| {
             ts_ms < origin
                 || inner.pending_video.last().is_some_and(|(last, _)| {
                     let dts = (ts_ms - origin).saturating_mul(90);
@@ -154,10 +197,12 @@ impl LiveState {
             );
             inner.reset_timeline();
         }
-        if inner.origin_ms.is_none() && !is_idr {
-            return;
+        if is_idr {
+            inner.playback.start_at_keyframe(ts_ms);
         }
-        let origin = *inner.origin_ms.get_or_insert(ts_ms);
+        let Some(origin) = inner.playback.origin_ms() else {
+            return;
+        };
         let dts = ts_ms.saturating_sub(origin).saturating_mul(90);
         if is_idr
             && inner
@@ -177,17 +222,22 @@ impl LiveState {
         if inner.epoch != epoch {
             return;
         }
-        let Some(rate) = inner
+        let Playback::Active {
+            config,
+            origin_ms: origin,
+        } = &inner.playback
+        else {
+            return;
+        };
+        let Some(rate) = config
             .header
+            .audio
             .as_ref()
-            .and_then(|h| h.audio.as_ref())
             .map(|a| u64::from(a.sample_rate))
         else {
             return;
         };
-        let Some(origin) = inner.origin_ms else {
-            return;
-        };
+        let origin = *origin;
         if ts_ms < origin || inner.last_seq[1].is_some_and(|last| seq <= last) {
             return;
         }
@@ -215,7 +265,7 @@ impl LiveState {
 
     fn playlist(&self) -> Option<String> {
         let inner = self.inner.lock().unwrap();
-        inner.header.as_ref()?;
+        inner.playback.config()?;
         let (first, _, _) = inner.segments.front()?;
         let target_duration = inner
             .segments
@@ -237,7 +287,12 @@ impl LiveState {
 
     #[cfg(test)]
     fn init_segment(&self) -> Option<Bytes> {
-        self.inner.lock().unwrap().init.clone()
+        self.inner
+            .lock()
+            .unwrap()
+            .playback
+            .config()
+            .map(|c| c.init.clone())
     }
 
     fn segment(&self, n: u32) -> Option<Bytes> {
@@ -253,10 +308,13 @@ impl LiveState {
 
 impl LiveInner {
     fn reset_timeline(&mut self) {
-        if self.origin_ms.is_some() {
-            self.discontinuities += 1;
-        }
-        self.origin_ms = None;
+        self.playback = match std::mem::take(&mut self.playback) {
+            Playback::Active { config, .. } => {
+                self.discontinuities += 1;
+                Playback::WaitingForKeyframe(config)
+            }
+            other => other,
+        };
         self.pending_bytes = 0;
         self.audio_next_dts = 0;
         self.last_seq = [None; 2];
@@ -272,7 +330,10 @@ impl LiveInner {
 /// contiguous by construction: each segment's base is the previous base
 /// plus the sum of its sample durations.
 fn cut_segment(inner: &mut LiveInner, next_segment_base_ticks: u64) {
-    let has_audio = inner.header.as_ref().is_some_and(|h| h.audio.is_some());
+    let has_audio = inner
+        .playback
+        .config()
+        .is_some_and(|c| c.header.audio.is_some());
     let pending = std::mem::take(&mut inner.pending_video);
     let Some(&(seg_base_ticks, _)) = pending.first() else {
         return;
@@ -436,7 +497,7 @@ async fn init(State(state): State<Arc<LiveState>>, Path(name): Path<String>) -> 
         if epoch != Some(inner.epoch) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        inner.init.clone()
+        inner.playback.config().map(|c| c.init.clone())
     };
     match init {
         Some(bytes) => ([(header::CONTENT_TYPE, "video/mp4")], bytes).into_response(),
@@ -463,6 +524,11 @@ mod tests {
         0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
     ];
     const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
+
+    fn current_header(state: &LiveState) -> StreamHeader {
+        let inner = state.inner.lock().unwrap();
+        inner.playback.config().unwrap().header.clone()
+    }
 
     fn state_with_header(fps: u32) -> Arc<LiveState> {
         let state = LiveState::new();
@@ -715,7 +781,7 @@ mod tests {
     #[test]
     fn invalid_metadata_is_rejected_without_poisoning_state() {
         let state = state_with_av_header(30);
-        let valid = state.inner.lock().unwrap().header.clone().unwrap();
+        let valid = current_header(&state);
         for bad in [
             StreamHeader {
                 sps: vec![],
@@ -734,9 +800,31 @@ mod tests {
                 ..valid.clone()
             },
         ] {
-            assert!(state.set_session(1, bad).is_err());
-            assert_eq!(state.inner.lock().unwrap().header.as_ref(), Some(&valid));
+            assert!(state.set_session(1, Some(&bad)).is_err());
+            assert_eq!(current_header(&state), valid);
         }
+    }
+
+    #[test]
+    fn same_epoch_reconnect_preserves_playback_and_rejects_type_changes() {
+        let state = state_with_header(1);
+        let header = current_header(&state);
+        state.push_video(au(1), 0, true, 0, 0);
+        state.push_video(au(2), 1, true, 1000, 0);
+        let playlist = state.playlist().unwrap();
+        state.set_session(0, Some(&header)).unwrap();
+        assert!(state.set_session(0, None).is_err());
+        assert_eq!(state.playlist(), Some(playlist));
+        state.set_session(1, None).unwrap();
+        assert!(state.init_segment().is_none());
+        assert!(state.playlist().is_none());
+        assert!(state.set_session(1, Some(&header)).is_err());
+        state.set_session(2, Some(&header)).unwrap();
+        state.push_video(au(3), 2, false, 2000, 2);
+        assert!(matches!(
+            state.inner.lock().unwrap().playback,
+            Playback::WaitingForKeyframe(_)
+        ));
     }
 
     #[test]
@@ -744,8 +832,8 @@ mod tests {
         let state = state_with_header(1);
         state.push_video(au(0), 500, true, 500_000, 0);
         state.push_video(au(0), 501, true, 501_000, 0);
-        let header = state.inner.lock().unwrap().header.clone().unwrap();
-        state.set_session(2, header).unwrap();
+        let header = current_header(&state);
+        state.set_session(2, Some(&header)).unwrap();
         state.push_video(au(0), 502, true, 502_000, 0); // queued old epoch
         assert!(state.inner.lock().unwrap().pending_video.is_empty());
         state.push_video(au(0), 0, true, 0, 2);

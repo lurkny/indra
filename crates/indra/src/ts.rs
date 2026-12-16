@@ -423,27 +423,30 @@ const SAMPLE_RATES: [u32; 13] = [
     7_350,
 ];
 
-/// Splits an ADTS-framed AAC elementary stream into raw AAC frames (ADTS
-/// headers stripped) and derives the `AudioSpecificConfig` from the first
-/// header.
+/// A configuration change precedes the first frame that uses it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdtsEvent {
+    Config(AudioConfig),
+    Frame(Bytes),
+}
+
+/// Splits an ADTS stream into ordered configuration changes and raw AAC frames.
 #[derive(Debug, Default)]
 pub struct AdtsSplitter {
     buf: BytesMut,
     /// (profile, `sampling_frequency_index`, channels) of the last header
     /// seen; the config is rebuilt only when this changes.
     config_key: Option<(u8, u8, u8)>,
-    config: Option<AudioConfig>,
-    config_changed: bool,
 }
 
 impl AdtsSplitter {
     pub fn has_pending_frame(&self) -> bool {
         !self.buf.is_empty()
     }
-    /// Feed one chunk; returns raw AAC frames with ADTS headers stripped.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<AdtsEvent> {
         self.buf.extend_from_slice(chunk);
-        let mut frames = Vec::new();
+        let mut events = Vec::new();
 
         loop {
             // Resync: 12 sync bits (0xFF F?).
@@ -482,8 +485,8 @@ impl AdtsSplitter {
                 break; // wait for the rest of the frame
             }
             let frame = self.buf.split_to(frame_len).freeze();
-            if frame_len > header_len {
-                frames.push(frame.slice(header_len..));
+            if frame_len == header_len {
+                continue;
             }
 
             // Derive/refresh the AudioSpecificConfig (ISO/IEC 14496-3):
@@ -502,24 +505,15 @@ impl AdtsSplitter {
                     .get(usize::from(sfi))
                     .copied()
                     .unwrap_or(48_000);
-                self.config = Some(AudioConfig {
+                events.push(AdtsEvent::Config(AudioConfig {
                     asc,
                     sample_rate,
                     channels: if channels == 7 { 8 } else { channels },
-                });
-                self.config_changed = true;
+                }));
             }
+            events.push(AdtsEvent::Frame(frame.slice(header_len..)));
         }
-        frames
-    }
-
-    /// Returns the audio config once after each change.
-    pub fn take_codec_change(&mut self) -> Option<AudioConfig> {
-        if self.config_changed {
-            self.config_changed = false;
-            return self.config.clone();
-        }
-        None
+        events
     }
 }
 
@@ -817,21 +811,57 @@ mod tests {
 
         // Feed byte-at-a-time (chunk-split frames).
         let mut splitter = AdtsSplitter::default();
-        let mut frames = Vec::new();
+        let mut events = Vec::new();
         for byte in &stream {
-            frames.extend(splitter.feed(&[*byte]));
+            events.extend(splitter.feed(&[*byte]));
         }
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].len(), 100);
-        assert_eq!(frames[0][0], 0xAA);
-        assert_eq!(frames[1].len(), 50);
+        let [
+            AdtsEvent::Config(config),
+            AdtsEvent::Frame(first),
+            AdtsEvent::Frame(second),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(first.as_ref(), &[0xAA; 100]);
+        assert_eq!(second.as_ref(), &[0xBB; 50]);
 
-        let config = splitter.take_codec_change().unwrap();
         // AAC LC (AOT 2), 48 kHz (index 3), stereo → ASC 0x11 0x90.
         assert_eq!(config.asc, vec![0x11, 0x90]);
         assert_eq!(config.sample_rate, 48_000);
         assert_eq!(config.channels, 2);
-        assert!(splitter.take_codec_change().is_none());
+    }
+
+    #[test]
+    fn adts_config_changes_are_independent_of_chunk_boundaries() {
+        let first = adts_frame(&[1]);
+        let mut second = adts_frame(&[2]);
+        second[2] = 0x40 | (4 << 2); // 44.1 kHz
+        let mut reference = AdtsSplitter::default();
+        let mut expected = reference.feed(&first);
+        expected.extend(reference.feed(&second));
+        assert!(matches!(
+            expected.as_slice(),
+            [
+                AdtsEvent::Config(AudioConfig {
+                    sample_rate: 48_000,
+                    ..
+                }),
+                AdtsEvent::Frame(_),
+                AdtsEvent::Config(AudioConfig {
+                    sample_rate: 44_100,
+                    ..
+                }),
+                AdtsEvent::Frame(_),
+            ]
+        ));
+        let stream = [first, second].concat();
+        for split in 0..=stream.len() {
+            let mut splitter = AdtsSplitter::default();
+            let mut events = splitter.feed(&stream[..split]);
+            events.extend(splitter.feed(&stream[split..]));
+            assert_eq!(events, expected, "split at {split}");
+        }
     }
 
     #[test]
@@ -839,9 +869,10 @@ mod tests {
         let mut stream = vec![0x00, 0x13, 0x37];
         stream.extend(adts_frame(&[0xCC; 10]));
         let mut splitter = AdtsSplitter::default();
-        let frames = splitter.feed(&stream);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].len(), 10);
+        let events = splitter.feed(&stream);
+        assert!(
+            matches!(events.as_slice(), [AdtsEvent::Config(_), AdtsEvent::Frame(frame)] if frame.len() == 10)
+        );
     }
     #[test]
     fn review_pat_accepts_nonzero_pointer_field() {

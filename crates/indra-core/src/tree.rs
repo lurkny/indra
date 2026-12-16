@@ -142,7 +142,7 @@ impl CandidateTable {
     /// chains: a chain longer than the table must revisit a node
     /// (pigeonhole), so it loops. The hop bound avoids allocating a
     /// visited-set for each candidate.
-    fn creates_cycle(&self, candidate: &Candidate, self_id: &EndpointId) -> bool {
+    pub fn creates_cycle(&self, candidate: &Candidate, self_id: &EndpointId) -> bool {
         let mut current = candidate.parent;
         for _ in 0..=self.entries.len() {
             let Some(id) = current else {
