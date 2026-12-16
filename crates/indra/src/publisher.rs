@@ -147,7 +147,8 @@ impl Request {
 
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Waiting,
     Negotiating,
@@ -215,7 +216,7 @@ async fn receive(
         let previous = ingest.video_frames();
         ingest.feed(&chunk[..n], distributor)?;
         // Junk, partial packets and audio alone cannot hold the slot forever.
-        if ingest.video_frames() != previous && distributor.has_session() {
+        if ingest.video_frames() != previous && distributor.epoch().is_some() {
             transition(state, Phase::Streaming);
             deadline = Instant::now() + VIDEO_TIMEOUT;
         } else if Instant::now() >= deadline {
@@ -272,7 +273,7 @@ mod tests {
                 }
                 publisher.shutdown().await?;
                 phases.wait_for(|p| *p == Phase::Interrupted).await?;
-                assert!(!distributor.has_session());
+                assert!(distributor.epoch().is_none());
                 for seq in 0..3 {
                     let (epoch, wire) = frames.try_recv()?;
                     if seq == 0 {
@@ -335,6 +336,6 @@ mod tests {
         let state = watch::Sender::new(Phase::Waiting);
         let err = receive(stream, &distributor, 30, &state).await.unwrap_err();
         assert!(err.to_string().contains("no configured H.264"));
-        assert!(!distributor.has_session());
+        assert!(distributor.epoch().is_none());
     }
 }

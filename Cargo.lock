@@ -1582,6 +1582,7 @@ dependencies = [
  "iroh-tickets",
  "n0-future",
  "open",
+ "serde",
  "srt-tokio",
  "tokio",
  "tokio-util",

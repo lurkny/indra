@@ -8,6 +8,7 @@
 //!   and remuxes it for browser playback over local HTTP.
 
 mod annexb;
+mod dashboard;
 mod data_plane;
 mod fmp4;
 mod ingest;
@@ -74,6 +75,9 @@ enum Command {
         /// Accept MPEG-TS from one encoder at tcp://IP:PORT or srt://IP:PORT.
         #[arg(long, conflicts_with = "source")]
         listen: Option<publisher::ListenAddr>,
+        /// Serve the local health and topology dashboard on 127.0.0.1 (0 picks a port).
+        #[arg(long)]
+        dashboard_port: Option<u16>,
         /// Disable relays for local or LAN broadcasts.
         #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
         relay_mode: RelayModeArg,
@@ -155,6 +159,7 @@ async fn main() -> Result<()> {
             capacity,
             source,
             listen,
+            dashboard_port,
             relay_mode,
             fps,
         } => {
@@ -163,6 +168,7 @@ async fn main() -> Result<()> {
                 capacity,
                 source.as_deref(),
                 listen,
+                dashboard_port,
                 relay_mode,
                 fps,
             )
@@ -194,6 +200,7 @@ async fn host(
     capacity: u32,
     source_path: Option<&Path>,
     listen: Option<publisher::ListenAddr>,
+    dashboard_port: Option<u16>,
     relay_mode: RelayModeArg,
     fps: u32,
 ) -> Result<()> {
@@ -235,19 +242,34 @@ async fn host(
     let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&endpoint.id()));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
-    let logger = tokio::spawn(log_gossip_events(receiver));
+    let (state, phases) = tokio::sync::watch::channel(publisher::Phase::Waiting);
+    let dashboard = if let Some(port) = dashboard_port {
+        let source = match (listen, source_path) {
+            (Some(publisher::ListenAddr::Tcp(_)), _) => "TCP",
+            (Some(publisher::ListenAddr::Srt(_)), _) => "SRT",
+            (_, Some(path)) if path == Path::new("-") => "Stdin",
+            (_, Some(_)) => "File",
+            _ => "Synthetic",
+        };
+        Some(
+            dashboard::start(
+                port,
+                endpoint.id(),
+                distributor.clone(),
+                source,
+                listen.map(|_| phases),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let logger = tokio::spawn(log_gossip_events(receiver, dashboard));
 
     let driver = if let Some(listener) = listener {
         let distributor = distributor.clone();
         tokio::spawn(async move {
-            if let Err(err) = publisher::run(
-                listener,
-                distributor,
-                fps,
-                tokio::sync::watch::Sender::new(publisher::Phase::Waiting),
-            )
-            .await
-            {
+            if let Err(err) = publisher::run(listener, distributor, fps, state).await {
                 warn!("publisher listener ended: {err:#}");
             }
         })
@@ -493,17 +515,21 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<Contr
     }
 }
 
-async fn log_gossip_events(mut receiver: GossipReceiver) {
+async fn log_gossip_events(
+    mut receiver: GossipReceiver,
+    dashboard: Option<Arc<dashboard::Dashboard>>,
+) {
     use n0_future::StreamExt as _;
 
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
-                Ok(decoded) => info!(
-                    from = %message.delivered_from,
-                    ?decoded,
-                    "control message"
-                ),
+                Ok(decoded) => {
+                    if let Some(dashboard) = &dashboard {
+                        dashboard.observe(&decoded);
+                    }
+                    info!(from = %message.delivered_from, ?decoded, "control message");
+                }
                 Err(err) => warn!(
                     from = %message.delivered_from,
                     "failed to decode control message: {err}"
