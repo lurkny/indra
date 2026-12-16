@@ -92,3 +92,16 @@ The `--listen` and `--source` options are mutually exclusive.
 - **No picture after a restart** — Wait for the watcher to reconnect and
   receive a keyframe. Reload the local player if the browser stopped retrying.
 - **No sound** — Check the chosen OBS audio track and unmute the player.
+
+## Monitor the broadcast
+
+Add `--dashboard-port 8801` to the host command, then open
+`http://127.0.0.1:8801/` on the host. Use port `0` to pick an available
+port and read the printed `dashboard` URL. The dashboard is off by default
+and binds only to IPv4 loopback. Its read-only JSON endpoint is `/api/status`.
+
+The monitor samples encoded media payloads once per second. Bitrate excludes
+transport overhead and counts each frame once, regardless of fan-out. A
+direct registration can still be waiting for stream metadata. Other routes
+are estimates from recent gossip, limited to 2,048 reported peers. These
+figures describe the observed tree and cannot provide an exact viewer count.

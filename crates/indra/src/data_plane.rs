@@ -148,8 +148,12 @@ impl Distributor {
         self.session.send_replace(None);
     }
 
-    pub fn has_session(&self) -> bool {
-        self.session.borrow().is_some()
+    pub fn epoch(&self) -> Option<u64> {
+        self.session.borrow().as_ref().map(|s| s.epoch)
+    }
+
+    pub fn capacity(&self) -> u32 {
+        self.max_children
     }
 
     fn register(&self, child: EndpointId) -> Result<ChildRegistration<'_>> {

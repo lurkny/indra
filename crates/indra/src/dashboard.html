@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Indra · Broadcast monitor</title>
+<style>
+* {box-sizing:border-box}
+:root {color-scheme:dark; --ink:#eff6f5; --dim:#9baeb5; --mint:#6de6be; --rule:#2a3841}
+body {margin:0; background:#10171d; color:var(--ink); font:15px/1.5 system-ui,sans-serif}
+main {width:min(1050px,92%); margin:40px auto}
+header,.line {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px}
+header {border-bottom:1px solid var(--rule); padding-bottom:20px; margin-bottom:34px}
+b {font-size:22px; letter-spacing:-.05em}
+small,p,dt,th {color:var(--dim); font-size:14px}
+h1,h2,dl,p {margin:0}
+h1 {font-size:clamp(24px,4vw,32px); letter-spacing:-.04em}
+h2 {font-size:20px; letter-spacing:-.025em}
+#state {color:#f4c977; background:#243138; background:color-mix(in srgb,currentColor 9%,transparent); border-radius:24px; padding:6px 14px; font-weight:600}
+#state::before {content:"●"; font-size:12px; margin-right:8px}
+#state.live {color:var(--mint)}
+section {border:1px solid var(--rule); background:#162129; border-radius:14px; padding:22px; margin:20px 0}
+dl {display:grid; grid-template-columns:repeat(4,1fr); gap:16px}
+dd {margin:2px 0 0; font-size:29px; font-weight:600; font-variant-numeric:tabular-nums}
+dd small {margin-left:6px; font-weight:400}
+svg {display:block; width:100%; height:100px; margin:12px 0 6px; background:repeating-linear-gradient(to top,var(--rule) 0 1px,transparent 1px 25%)}
+table {border-collapse:collapse; width:100%; white-space:nowrap; text-align:left; margin:16px 0}
+td,th {border-block:1px solid var(--rule); padding:12px 12px 12px 0}
+th {font-weight:500}
+code {font:14px ui-monospace,monospace; color:var(--mint)}
+@media (max-width:680px) {dl {grid-template-columns:1fr 1fr} section {padding:14px} main {margin-top:20px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <b><span style="color:var(--mint)">◈</span> indra</b>
+  <small id="updated">Connecting to host…</small>
+</header>
+<div class="line"><h1>Broadcast monitor</h1><span id="state" role="status">Connecting</span></div>
+<p id="source"></p>
+<section>
+  <dl>
+    <div><dt>Media bitrate</dt><dd><span id="rate">—</span><small>kbps</small></dd></div>
+    <div><dt>Video</dt><dd><span id="video">—</span><small>fps</small></dd></div>
+    <div><dt>Audio</dt><dd><span id="audio">—</span><small>frames/s</small></dd></div>
+    <div><dt>Child slots used</dt><dd id="slots">—</dd></div>
+  </dl>
+  <svg viewBox="0 0 590 100" preserveAspectRatio="none" role="img" aria-label="Media bitrate history">
+    <polyline id="history" fill="none" stroke="#6de6be" stroke-width="2" vector-effect="non-scaling-stroke"/>
+  </svg>
+  <div class="line"><small>Bitrate · last 60 samples</small><small id="age"></small></div>
+</section>
+<section>
+  <div class="line"><h2>Distribution tree</h2><small>Host &nbsp;<code id="root"></code></small></div>
+  <div style="overflow-x:auto">
+    <table>
+      <thead><tr><th>Peer</th><th>Parent</th><th>Hops</th><th>Free slots</th><th>Route</th></tr></thead>
+      <tbody id="routes"></tbody>
+    </table>
+  </div>
+  <p>Direct registrations come from this host. Other routes and free slots reflect peer announcements from the last 15 seconds.</p>
+</section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const set = (id, text) => el(id).textContent = text;
+const labels = {waiting:'Waiting for publisher', negotiating:'Negotiating', awaiting_config:'Waiting for video', streaming:'Streaming', interrupted:'Interrupted'};
+const samples = [];
+function draw(data) {
+  const stale = data.phase === 'streaming' && data.last_video_ms > 2500;
+  set('state', stale ? 'Video stalled' : labels[data.phase]);
+  el('state').classList.toggle('live', !stale && data.phase === 'streaming');
+  set('source', data.source + (data.epoch ? '  ·  Epoch ' + data.epoch : ''));
+  set('updated', 'Updated ' + new Date().toLocaleTimeString());
+  set('rate', data.rates.kbps.toLocaleString());
+  set('video', data.rates.video_fps);
+  set('audio', data.rates.audio_fps);
+  set('slots', data.children.length + ' / ' + data.capacity);
+  set('age', data.last_video_ms === null ? 'No video yet' : 'Last video ' + (data.last_video_ms/1000).toFixed(1) + ' s ago');
+  samples.push(data.rates.kbps);
+  if (samples.length > 60) samples.shift();
+  const peak = Math.max(1, ...samples);
+  el('history').setAttribute('points', samples.map((v,i) => [(60-samples.length+i)*10,98-94*v/peak].join(',')).join(' '));
+  set('root', data.root.slice(0,12));
+  el('root').title = data.root;
+  const rows = document.createDocumentFragment();
+  const peers = new Map(data.peers.map(p => [p.id,p]));
+  const ids = new Set([...data.children, ...peers.keys()]);
+  for (const id of ids) {
+    const direct = data.children.includes(id);
+    const peer = peers.get(id);
+    const parent = direct ? data.root : peer.parent;
+    const row = document.createElement('tr');
+    const route = direct ? 'Direct' : peer.depth == null ? 'Reconnecting' : 'Reported';
+    for (const value of [id, parent === data.root ? 'Host' : parent, direct ? 1 : peer.depth, peer?.free, route]) {
+      const cell = row.insertCell();
+      if (typeof value === 'string' && value.length > 20) {
+        cell.title = value;
+        cell.textContent = value.slice(0,12);
+      } else cell.textContent = value ?? '—';
+    }
+    rows.append(row);
+  }
+  if (!ids.size) {
+    const row = document.createElement('tr');
+    const cell = row.insertCell();
+    cell.colSpan = 5;
+    cell.textContent = 'No peers connected yet';
+    rows.append(row);
+  }
+  el('routes').replaceChildren(rows);
+}
+async function refresh() {
+  try {
+    const response = await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if (!response.ok) throw Error();
+    draw(await response.json());
+  } catch {
+    set('state','Host unavailable');
+    el('state').classList.remove('live');
+  }
+  setTimeout(refresh,1000);
+}
+refresh();
+</script>
+</body>
+</html>
