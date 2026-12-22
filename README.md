@@ -1,0 +1,169 @@
+# Indra
+
+Indra sends live video over a peer-to-peer network. One **host** sends the
+stream to **watchers**. Each watcher can forward the stream to other watchers.
+This reduces the number of connections that the host needs.
+
+Indra uses iroh to send H.264 video and optional AAC-LC audio over QUIC.
+Each viewer runs `indra watch` on the same computer as the player.
+The watcher supplies the video and audio to the player through HTTP Live
+Streaming (HLS).
+
+## Build Indra
+
+Use Rust 1.98 or later with Cargo. The examples use a POSIX shell.
+Run the commands from the root directory of this repository.
+
+```sh
+cargo build --locked -p indra
+```
+
+The examples use `target/debug/indra`. To build `target/release/indra`,
+add `--release` to the build command.
+
+## Play the example video
+
+This test uses two terminals on one computer. The host sends
+[`clip.h264`](clip.h264) repeatedly at 30 frames per second.
+The file has no audio.
+
+**Keep the host key private.** Do not use the `host.key` file in this
+repository. Anyone with a copy can use the same host identity.
+Indra creates a key if the specified file does not exist.
+
+1. In the first terminal, start the host.
+
+   ```sh
+   ./target/debug/indra host --key-file "$HOME/.indra/host.key" \
+     --source clip.h264 --fps 30 --relay-mode disabled --dashboard-port 0
+   ```
+
+2. Copy the value after `host ticket:`. Keep the first terminal open.
+3. Replace `HOST_TICKET` in the next command with the value from step 2.
+4. In the second terminal, start the watcher.
+
+   ```sh
+   ./target/debug/indra watch --ticket 'HOST_TICKET' --relay-mode disabled
+   ```
+
+5. Wait a few seconds for the video to start in the browser.
+   If the browser does not open, open the URL after `playback:`.
+6. Open the `dashboard:` URL that the host shows in the first terminal.
+   The dashboard shows the bit rate and the connections to the host.
+7. To stop the test, press **Ctrl+C** in each terminal.
+
+## Broadcast from OBS Studio
+
+The host accepts one encoder at a time. The SRT and TCP listeners do not
+authenticate the encoder. This example uses `127.0.0.1` so that only a
+local encoder can connect.
+
+1. On the computer with OBS Studio, start the host.
+
+   ```sh
+   ./target/debug/indra host --key-file "$HOME/.indra/host.key" \
+     --listen srt://127.0.0.1:9000 --fps 30 --capacity 2
+   ```
+
+2. In OBS Studio, use the settings in the table. See the [OBS guide](OBS.md)
+   for the full procedure.
+
+   | Setting | Value |
+   | --- | --- |
+   | Stream service | Custom |
+   | Server | The URL after `publisher:` |
+   | Stream key | Leave this field blank. |
+   | Video encoder | H.264 |
+   | Frame rate | 30 frames per second |
+   | B-frames | 0 |
+   | Keyframe interval | 1 second |
+   | Audio (optional) | One AAC-LC track |
+
+3. Select **Start Streaming**.
+4. Give each viewer the value after `host ticket:`.
+5. On each viewer computer, replace `HOST_TICKET` in the next command with this value.
+6. Start the watcher.
+
+   ```sh
+   ./target/debug/indra watch --ticket 'HOST_TICKET'
+   ```
+
+If the host stays active when you restart OBS Studio, the host ticket stays valid.
+
+## Host inputs
+
+Do not use `--source` and `--listen` together. Set `--fps` to the frame rate
+of the source. The range is 1 to 240 frames per second. The default is 30.
+
+| Input option | Function |
+| --- | --- |
+| `--source clip.h264` | The host reads a raw H.264 Annex B file repeatedly. |
+| `--source -` | The host reads H.264 Annex B or MPEG-TS from standard input. The source controls the data rate. |
+| `--listen srt://127.0.0.1:9000` | The host receives MPEG-TS from an SRT caller. |
+| `--listen tcp://127.0.0.1:9000` | The host receives MPEG-TS over TCP. |
+| No input option | The host sends test data. The player cannot show video from this data. |
+
+For MPEG-TS, use H.264 video with a maximum of one AAC-LC audio track.
+Indra does not support B-frames.
+
+## Peer connections
+
+The host and the watchers form a tree. Each watcher receives the stream from
+one parent. By default, the watcher tries the host first. If the host is at
+capacity or the connection fails, the watcher looks for another parent.
+
+Each parent sends a full copy of the stream to each direct child.
+For a 4 Mbit/s stream and two children, the parent needs 8 Mbit/s of upload
+capacity plus network overhead.
+
+| Option | Function |
+| --- | --- |
+| `--capacity N` | Set the maximum number of direct children. The default is 8 for a host and 4 for a watcher. To receive only, use `--capacity 0` on a watcher. |
+| `--relay-mode disabled` | To disable iroh relays, use this option on the host and all watchers. |
+| `--parent-ticket TICKET` | To select a fixed parent, use its `watch ticket:` value. Keep the host ticket in `--ticket`. The watcher cannot select a different parent. |
+
+## Local playback and dashboard
+
+The player and the dashboard listen only on `127.0.0.1`.
+
+- The watcher uses port `8800` by default. If the port is in use, the watcher
+  selects a free port. Use `--port` to specify a different port.
+- The browser player loads hls.js from jsDelivr. If the browser has native
+  HLS support, it can play the stream without hls.js.
+- For VLC or mpv, start the watcher with `--no-open`.
+  Add `stream.m3u8` to the playback URL.
+  The default URL is `http://127.0.0.1:8800/stream.m3u8`.
+- The watcher returns HTTP 503 until the first video segment is complete.
+  If playback does not start, reload the page after a few seconds.
+- The host dashboard is off by default. Use `--dashboard-port 0` to select
+  a free port. The dashboard also supplies JSON data at `/api/status`.
+
+## Development
+
+The [indra crate](crates/indra) contains the host and watcher.
+The [indra-core crate](crates/indra-core) defines the protocol and the rules
+for parent selection. See [Architecture](ARCHITECTURE.md) for the data flow
+and the message formats.
+
+Run the workspace tests with Cargo.
+
+```sh
+cargo test --workspace --all-features --locked
+```
+
+The [tree test](scripts/test-tree.sh) starts a host and four watchers.
+It checks parent selection when the host reaches its capacity.
+The host uses the default iroh relay service for this test.
+
+```sh
+bash scripts/test-tree.sh
+```
+
+The [broadcast test](scripts/test-broadcast.py) checks TCP and SRT playback
+before and after an encoder restart. It requires Python 3.9 or later,
+ffprobe, and FFmpeg with libx264, AAC, and SRT support.
+
+```sh
+cargo build --locked -p indra
+python3 scripts/test-broadcast.py target/debug/indra
+```
