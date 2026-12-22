@@ -29,6 +29,10 @@ jobs:
         run: |
           cargo build --locked -p indra
           python3 scripts/test-broadcast.py target/debug/indra
+          python3 scripts/test-broadcast.py target/debug/indra --low-latency
+      - name: Verify automatic discovery and forwarding without relays
+        timeout-minutes: 2
+        run: bash scripts/test-tree.sh
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

@@ -28,7 +28,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::web::LiveState;
@@ -40,7 +40,10 @@ use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    sync::{broadcast, watch},
+    time,
+};
 use tracing::{info, warn};
 
 use crate::source::verify_synthetic_payload;
@@ -59,14 +62,97 @@ pub enum PayloadCheck {
 /// Frames buffered per child. Drop children that lag behind this.
 const BROADCAST_CAPACITY: usize = 64;
 
-/// Idle time before the parent counts as lost. Generous for the 10 fps
-/// source rate.
-const UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Keep the hard deadline even when no replacement parent is available.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Allow several round trips on slow paths and extra time for relay changes.
+fn network_grace(conn: &Connection) -> Duration {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map_or(Duration::from_secs(2), |path| {
+            let floor = if path.is_relay() { 1500 } else { 500 };
+            path.stats()
+                .rtt
+                .saturating_mul(6)
+                .clamp(Duration::from_millis(floor), UPSTREAM_IDLE_TIMEOUT)
+        })
+}
+
+/// Progress uses the local monotonic clock. Remote timestamps can reset
+/// during a broadcast and cannot be compared to the watcher's clock.
+#[derive(Clone)]
+pub(crate) struct VideoProgress {
+    start: time::Instant,
+    last_ms: Arc<AtomicU64>,
+    grace: Duration,
+}
+
+impl VideoProgress {
+    fn new(fps: u32, network: Duration) -> Self {
+        Self {
+            start: time::Instant::now(),
+            last_ms: Arc::default(),
+            grace: network.max(Duration::from_secs(3) / fps.max(1)),
+        }
+    }
+
+    fn record(&self) {
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn stalled(&self) -> bool {
+        let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        last.elapsed() >= self.grace
+    }
+}
 
 /// Max bytes per `read_chunk` call on the upstream stream.
 const READ_CHUNK_LEN: usize = 64 * 1024;
 
 const MAX_METADATA_LEN: usize = 64 * 1024;
+
+/// Estimate how many complete copies of the stream fit the configured link.
+/// Only new subscriptions are limited. A rate spike must not evict a child.
+#[derive(Debug)]
+struct UploadBudget {
+    kbps: u32,
+    epoch: u64,
+    start: Instant,
+    bytes: u64,
+    slots: u32,
+}
+
+impl UploadBudget {
+    fn new(kbps: u32) -> Self {
+        Self {
+            kbps,
+            epoch: 0,
+            start: Instant::now(),
+            bytes: 0,
+            slots: 1,
+        }
+    }
+
+    fn sample(&mut self, epoch: u64, bytes: usize, now: Instant) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.start = now;
+            self.bytes = 0;
+            self.slots = 1;
+        }
+        let elapsed = now.duration_since(self.start);
+        if elapsed >= Duration::from_secs(2) {
+            // Bytes per millisecond * 8 = kbit/s. Leave 15% for overhead.
+            let rate = (self.bytes * 8).div_ceil(elapsed.as_millis() as u64).max(1);
+            self.slots = (u64::from(self.kbps) * 85 / 100 / rate) as u32;
+            self.start = now;
+            self.bytes = 0;
+        }
+        self.bytes += bytes as u64;
+    }
+}
 
 struct ChildRegistration<'a> {
     distributor: &'a Distributor,
@@ -87,6 +173,7 @@ pub struct Distributor {
     tx: broadcast::Sender<(u64, Bytes)>,
     children: Mutex<HashSet<EndpointId>>,
     max_children: u32,
+    upload: Option<Mutex<UploadBudget>>,
     root: EndpointId,
     session: watch::Sender<Option<StreamSession>>,
     // Survives the gap between publisher connections, when session is None.
@@ -100,10 +187,16 @@ impl Distributor {
             tx,
             children: Mutex::new(HashSet::new()),
             max_children,
+            upload: None,
             root,
             session: watch::channel(None).0,
             last_host_epoch: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_upload_budget(mut self, kbps: Option<u32>) -> Self {
+        self.upload = kbps.map(|rate| Mutex::new(UploadBudget::new(rate)));
+        self
     }
 
     pub fn set_header(&self, header: Option<StreamHeader>) -> Result<()> {
@@ -153,14 +246,20 @@ impl Distributor {
     }
 
     pub fn capacity(&self) -> u32 {
-        self.max_children
+        self.upload.as_ref().map_or(self.max_children, |budget| {
+            self.max_children.min(budget.lock().unwrap().slots)
+        })
     }
 
     fn register(&self, child: EndpointId) -> Result<ChildRegistration<'_>> {
         let mut children = self.children.lock().expect("children lock poisoned");
         anyhow::ensure!(!children.contains(&child), "child already subscribed");
-        anyhow::ensure!(children.len() < self.max_children as usize, "at capacity");
+        if children.len() >= self.capacity() as usize {
+            info!(%child, "rejecting child: at capacity");
+            bail!("at capacity");
+        }
         children.insert(child);
+        info!(%child, "child registered");
         Ok(ChildRegistration {
             distributor: self,
             child,
@@ -172,7 +271,7 @@ impl Distributor {
     }
 
     pub fn available(&self) -> u32 {
-        self.max_children.saturating_sub(self.child_count() as u32)
+        self.capacity().saturating_sub(self.child_count() as u32)
     }
 
     pub fn child_ids(&self) -> Vec<EndpointId> {
@@ -193,6 +292,12 @@ impl Distributor {
     /// path). No children yet is not an error.
     pub fn publish_encoded(&self, encoded: Bytes) {
         if let Some(session) = self.session.borrow().as_ref() {
+            if let Some(budget) = &self.upload {
+                budget
+                    .lock()
+                    .unwrap()
+                    .sample(session.epoch, encoded.len(), Instant::now());
+            }
             let _ = self.tx.send((session.epoch, encoded));
         }
     }
@@ -213,11 +318,11 @@ impl Distributor {
                 let subscribe = Subscribe::decode(&sub_buf)?;
                 anyhow::ensure!(subscribe.root == self.root, "wrong stream root");
                 let registration = self.register(child)?;
-                let session = updates
-                    .wait_for(|session| session.is_some())
-                    .await?
-                    .clone()
-                    .expect("waited for a session");
+                let session = tokio::select! {
+                    result = updates.wait_for(Option::is_some) =>
+                        result?.clone().expect("waited for a session"),
+                    _ = conn.closed() => bail!("child disconnected while waiting for the source"),
+                };
                 anyhow::ensure!(
                     subscribe.epoch == 0 || subscribe.epoch == session.epoch,
                     "stale stream epoch"
@@ -235,11 +340,35 @@ impl Distributor {
 
         let result = tokio::select! {
             result = forward_loop(&mut send, &mut rx, child, epoch) => result,
+            _ = child_unresponsive(&conn) => bail!("child stopped acknowledging media"),
             _ = updates.changed() => Ok(()),
             _ = conn.closed() => Ok(()),
         };
         let _ = send.finish();
         result
+    }
+}
+
+/// QUIC may buffer writes to an abruptly terminated child for many seconds.
+/// Only reclaim its slot if STREAM data went out and no packet came back.
+/// An idle publisher by itself must not disconnect healthy children.
+async fn child_unresponsive(conn: &Connection) {
+    let mut previous = conn.stats();
+    let mut pending_since = None;
+    loop {
+        time::sleep(Duration::from_secs(1)).await;
+        let current = conn.stats();
+        if current.udp_rx.datagrams != previous.udp_rx.datagrams {
+            pending_since = None;
+        } else if current.frame_tx.stream > previous.frame_tx.stream {
+            pending_since.get_or_insert_with(time::Instant::now);
+        }
+        if let Some(since) = pending_since
+            && since.elapsed() >= network_grace(conn).max(Duration::from_secs(2))
+        {
+            return;
+        }
+        previous = current;
     }
 }
 
@@ -279,6 +408,7 @@ pub struct Upstream {
     conn: Connection,
     recv: RecvStream,
     session: StreamSession,
+    buf: BytesMut,
 }
 
 impl Upstream {
@@ -313,22 +443,61 @@ impl Upstream {
             conn,
             recv,
             session,
+            buf: BytesMut::new(),
         })
     }
 
-    /// Validate and install playback before retiring the old forwarding task.
-    pub fn install_playback(&self, live: &LiveState) -> Result<()> {
-        live.set_session(self.session.epoch, self.session.header.as_ref())
+    /// A backup must deliver video before it can replace a stalled parent.
+    /// Retain the complete first video frame for forwarding on acceptance.
+    pub async fn confirm_video(&mut self) -> Result<()> {
+        loop {
+            self.buf.resize(FRAME_HEADER_LEN, 0);
+            self.recv.read_exact(&mut self.buf).await?;
+            let header = *parse_header(&self.buf)?;
+            let len = header.payload_len.get() as usize;
+            self.buf.resize(FRAME_HEADER_LEN + len, 0);
+            self.recv
+                .read_exact(&mut self.buf[FRAME_HEADER_LEN..])
+                .await?;
+            if header.stream == indra_core::stream::Stream::Video.as_u8() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A forward-only parent must also reject incompatible codec changes.
+    /// Check the subscription before retiring the old forwarding task.
+    pub fn prepare(&self, distributor: &Distributor, live: Option<&LiveState>) -> Result<()> {
+        if let Some(current) = distributor.session.borrow().as_ref()
+            && current.epoch == self.session.epoch
+        {
+            anyhow::ensure!(
+                current == &self.session,
+                "session changed without a new epoch"
+            );
+        }
+        if let Some(live) = live {
+            live.set_session(self.session.epoch, self.session.header.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Install the session before the new parent is announced. The previous
     /// upstream must have stopped publishing before this call.
-    pub fn start(self, distributor: Arc<Distributor>) -> tokio::task::JoinHandle<Result<()>> {
+    pub fn start(
+        self,
+        distributor: Arc<Distributor>,
+    ) -> (tokio::task::JoinHandle<Result<()>>, VideoProgress) {
         let Self {
             conn,
             recv,
             session,
+            buf,
         } = self;
+        let progress = VideoProgress::new(
+            session.header.as_ref().map_or(10, |header| header.fps),
+            network_grace(&conn),
+        );
         let check = if session.header.is_some() {
             PayloadCheck::None
         } else {
@@ -343,7 +512,16 @@ impl Upstream {
                 true
             }
         });
-        tokio::spawn(run_upstream(conn, recv, distributor, epoch, check))
+        let task = tokio::spawn(run_upstream(
+            conn,
+            recv,
+            distributor,
+            epoch,
+            check,
+            buf,
+            progress.clone(),
+        ));
+        (task, progress)
     }
 }
 
@@ -354,12 +532,29 @@ async fn run_upstream(
     distributor: Arc<Distributor>,
     epoch: u64,
     check: PayloadCheck,
+    mut buf: BytesMut,
+    progress: VideoProgress,
 ) -> Result<()> {
     let mut stats = Stats::new(check);
-    // Reassembly accumulator: each chunk copies in once. Peel, decode, and
-    // forward after that are allocation-free.
-    let mut buf = BytesMut::new();
     loop {
+        // This includes any frame retained by confirm_video.
+        while let Some(wire) = try_peel_frame(&mut buf)? {
+            // Decode borrows the wire bytes (zero-copy payload). The clone
+            // is a refcount bump; the original is forwarded.
+            let frame = Frame::decode(wire.clone())?;
+            if matches!(frame.stream, indra_core::stream::Stream::Video) {
+                progress.record();
+            }
+            stats.record(&frame);
+            if distributor
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.epoch == epoch)
+            {
+                distributor.publish_encoded(wire);
+            }
+        }
         let chunk = match tokio::time::timeout(
             UPSTREAM_IDLE_TIMEOUT,
             recv.read_chunk(READ_CHUNK_LEN),
@@ -371,20 +566,6 @@ async fn run_upstream(
         };
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk);
-        while let Some(wire) = try_peel_frame(&mut buf)? {
-            // Decode borrows the wire bytes (zero-copy payload). The clone
-            // is a refcount bump; the original is forwarded.
-            let frame = Frame::decode(wire.clone())?;
-            stats.record(&frame);
-            if distributor
-                .session
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.epoch == epoch)
-            {
-                distributor.publish_encoded(wire);
-            }
-        }
     }
     anyhow::ensure!(buf.is_empty(), "upstream ended within a frame");
     stats.report_final(conn.remote_id());
@@ -537,6 +718,48 @@ mod tests {
         iroh::SecretKey::from_bytes(&[byte; 32]).public()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn probe_grace_accounts_for_network_and_low_frame_rates() {
+        let slow = VideoProgress::new(1, Duration::from_millis(500));
+        let fast = VideoProgress::new(30, Duration::from_millis(500));
+        let relay = VideoProgress::new(30, Duration::from_millis(1500));
+        time::advance(Duration::from_secs(1)).await;
+        assert!(fast.stalled());
+        assert!(!relay.stalled());
+        assert!(!slow.stalled());
+        time::advance(Duration::from_secs(2)).await;
+        assert!(relay.stalled());
+        assert!(slow.stalled());
+        slow.clone().record();
+        assert!(!slow.stalled());
+    }
+
+    #[test]
+    fn upload_budget_uses_one_copy_of_the_stream_and_resets_on_epoch_change() {
+        let host = Distributor::new(id(0), 3).with_upload_budget(Some(10_000));
+        let start = Instant::now();
+        let sample = |epoch, bytes, seconds| {
+            host.upload.as_ref().unwrap().lock().unwrap().sample(
+                epoch,
+                bytes,
+                start + Duration::from_secs(seconds),
+            )
+        };
+        sample(1, 1_000_000, 0);
+        let child = host.register(id(1)).unwrap();
+        assert_eq!(host.available(), 0);
+        sample(1, 500_000, 2); // 4 Mbit/s per copy.
+        assert_eq!(host.available(), 1);
+        sample(1, 3_000_000, 4); // 2 Mbit/s, capped by --capacity.
+        assert_eq!(host.capacity(), 3);
+        sample(1, 1, 6); // 12 Mbit/s. Keep the existing child.
+        assert_eq!(host.child_count(), 1);
+        assert!(host.register(id(2)).is_err());
+        drop(child);
+        sample(2, 1, 7);
+        assert_eq!(host.available(), 1);
+    }
+
     #[test]
     fn registrations_reject_duplicates_and_release_capacity() {
         let distributor = Distributor::new(id(0), 2);
@@ -601,6 +824,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_waiting_subscription_releases_the_slot() -> Result<()> {
+        let (server, client, server_conn, client_conn) = connections().await?;
+        let host = Arc::new(Distributor::new(server.id(), 1));
+        let serving = tokio::spawn({
+            let host = host.clone();
+            async move { host.serve_connection(server_conn).await }
+        });
+        let mut send = client_conn.open_uni().await?;
+        send.write_all(
+            &Subscribe {
+                root: server.id(),
+                epoch: 0,
+            }
+            .encode(),
+        )
+        .await?;
+        send.finish()?;
+        time::timeout(Duration::from_secs(2), async {
+            while host.child_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            client_conn.close(0u32.into(), b"leaving");
+            serving.await
+        })
+        .await??
+        .unwrap_err();
+        assert_eq!(host.available(), 1);
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn late_subscriber_receives_metadata_and_epoch_change_ends_stream() -> Result<()> {
         let (server, client, server_conn, client_conn) = connections().await?;
         let host = Arc::new(Distributor::new(server.id(), 1));
@@ -621,8 +877,8 @@ mod tests {
         )
         .await?;
         assert!(watcher.session.borrow().is_none());
-        upstream.install_playback(&LiveState::new())?;
-        let upstream = upstream.start(watcher);
+        upstream.prepare(&watcher, Some(&LiveState::new()))?;
+        let (upstream, _) = upstream.start(watcher);
         let session = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             metadata.wait_for(Option::is_some),

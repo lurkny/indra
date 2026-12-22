@@ -119,8 +119,32 @@ capacity plus network overhead.
 | Option | Function |
 | --- | --- |
 | `--capacity N` | Set the maximum number of direct children. The default is 8 for a host and 4 for a watcher. To receive only, use `--capacity 0` on a watcher. |
+| `--upload-kbps N` | Give the host or watcher an upload budget in kbit/s. Indra uses the measured stream rate to limit new connections. |
 | `--relay-mode disabled` | To disable iroh relays, use this option on the host and all watchers. |
 | `--parent-ticket TICKET` | To select a fixed parent, use its `watch ticket:` value. Keep the host ticket in `--ticket`. The watcher cannot select a different parent. |
+| `--forward-only` | Forward the stream without a local player or HTTP server. Use this option on a watcher. |
+
+With an upload budget, Indra initially permits one child if capacity is available.
+Every two seconds, Indra calculates how many copies fit in 85% of the budget.
+Existing connections stay active if the stream rate increases.
+The budget does not set a hard limit on network traffic.
+
+## Reduce playback delay
+
+For the local example, use this command in the second terminal.
+Replace `HOST_TICKET` with the ticket from the host.
+
+```sh
+./target/debug/indra watch --ticket 'HOST_TICKET' --relay-mode disabled --low-latency
+```
+
+The watcher sends short video fragments to the browser. At 30 frames per
+second, each fragment usually contains three frames. The player uses Media
+Source Extensions if the browser supports the stream. Otherwise, it uses HLS.
+
+For a Low-Latency HLS player, add `live.m3u8` to the playback URL.
+The standard playlist at `stream.m3u8` stays available.
+The `--forward-only` option excludes `--low-latency` and `--port`.
 
 ## Local playback and dashboard
 
@@ -128,7 +152,7 @@ The player and the dashboard listen only on `127.0.0.1`.
 
 - The watcher uses port `8800` by default. If the port is in use, the watcher
   selects a free port. Use `--port` to specify a different port.
-- The browser player loads hls.js from jsDelivr. If the browser has native
+- For standard HLS, the browser player loads hls.js from jsDelivr. If the browser has native
   HLS support, it can play the stream without hls.js.
 - For VLC or mpv, start the watcher with `--no-open`.
   Add `stream.m3u8` to the playback URL.
@@ -153,7 +177,7 @@ cargo test --workspace --all-features --locked
 
 The [tree test](scripts/test-tree.sh) starts a host and four watchers.
 It checks parent selection when the host reaches its capacity.
-The host uses the default iroh relay service for this test.
+The test uses two forwarding peers and two low-latency players. It disables relays.
 
 ```sh
 bash scripts/test-tree.sh
@@ -161,9 +185,10 @@ bash scripts/test-tree.sh
 
 The [broadcast test](scripts/test-broadcast.py) checks TCP and SRT playback
 before and after an encoder restart. It requires Python 3.9 or later,
-ffprobe, and FFmpeg with libx264, AAC, and SRT support.
+ffprobe, and FFmpeg with AAC, SRT, and either libx264 or libopenh264.
 
 ```sh
 cargo build --locked -p indra
 python3 scripts/test-broadcast.py target/debug/indra
+python3 scripts/test-broadcast.py target/debug/indra --low-latency
 ```

@@ -48,6 +48,8 @@ HEVC, AV1 and Opus are outside the supported ingest formats.
 Each direct child receives the full stream. Two children at the Full HD
 preset need roughly 9.32 Mbps upstream plus transport overhead. Reduce
 `--capacity` or the encoding bitrate if upload bandwidth is limited.
+Use `--upload-kbps 12000` to set a budget of 12 Mbit/s for new connections.
+Indra reserves 15% for overhead. A higher bit rate does not disconnect existing viewers.
 
 ## Watch and verify
 
@@ -56,6 +58,12 @@ On a second terminal or another computer, substitute the printed host ticket.
 ```sh
 indra watch --ticket '<host ticket>'
 ```
+
+For shorter playback delay, use `indra watch --ticket '<host ticket>' --low-latency`.
+Keep the keyframe interval at one second for OBS. A new watcher must wait
+for a keyframe. Indra cannot change the keyframe interval of encoded video.
+At 30 fps, the watcher can send the first fragment after three frame intervals.
+For an external Low-Latency HLS player, add `live.m3u8` to the playback URL.
 
 The watcher opens its local player. For VLC or mpv, append `stream.m3u8`
 to the printed playback URL, usually `http://127.0.0.1:8800/stream.m3u8`.
@@ -108,12 +116,13 @@ figures describe the observed tree and cannot provide an exact viewer count.
 
 ## Automated broadcast check
 
-Run from the repository root with Python 3.9+, FFmpeg with libx264, AAC
-and SRT support, and ffprobe on your PATH.
+Run from the repository root with Python 3.9+, FFmpeg, and ffprobe on your PATH.
+FFmpeg needs AAC, SRT, and either libx264 or libopenh264.
 
 ```sh
 cargo build --locked -p indra
 python3 scripts/test-broadcast.py target/debug/indra
+python3 scripts/test-broadcast.py target/debug/indra --low-latency
 ```
 
 The test starts relay-disabled hosts and watchers with temporary identities
@@ -121,3 +130,4 @@ and automatically assigned ports. It generates a test pattern and stereo
 audio, verifies the dashboard and decodes the watcher's HLS output, then
 restarts the encoder and checks for a fresh epoch on the same host and
 watcher. It runs once per transport. No camera or OBS installation is needed.
+The second command also checks the partial segments and playlist updates.

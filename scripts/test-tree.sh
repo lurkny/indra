@@ -13,6 +13,8 @@
 # gossip. Using --parent-ticket here would disable the behavior under test.
 
 set -Eeuo pipefail
+# Assertions below use the tree and distributor event logs.
+export RUST_LOG=indra=info
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$script_dir/.." && pwd)"
@@ -20,8 +22,8 @@ repo_dir="$(cd -- "$script_dir/.." && pwd)"
 clip_path="${1:-$repo_dir/clip.h264}"
 fps="${INDRA_TEST_FPS:-30}"
 base_port="${INDRA_TEST_BASE_PORT:-8801}"
-startup_gap="${INDRA_TEST_STARTUP_GAP:-6}"
-settle_seconds="${INDRA_TEST_SETTLE_SECONDS:-20}"
+startup_gap="${INDRA_TEST_STARTUP_GAP:-2}"
+settle_seconds="${INDRA_TEST_SETTLE_SECONDS:-10}"
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/indra-tree-test.XXXXXX")"
 
 pids=()
@@ -52,13 +54,14 @@ if [[ ! "$base_port" =~ ^[0-9]+$ ]] || ((base_port < 1 || base_port > 65532)); t
 fi
 
 printf 'Building indra...\n'
-cargo build --manifest-path "$repo_dir/Cargo.toml" -p indra
+cargo build --locked --manifest-path "$repo_dir/Cargo.toml" -p indra
 indra_bin="$repo_dir/target/debug/indra"
 
 printf 'Starting host (capacity 2)...\n'
 "$indra_bin" host \
     --key-file "$log_dir/host.key" \
     --capacity 2 \
+    --relay-mode disabled \
     --source "$clip_path" \
     --fps "$fps" \
     >"$log_dir/host.log" 2>&1 &
@@ -88,21 +91,22 @@ printf 'Host ticket acquired. Starting four watchers (capacity 1 each)...\n'
 start_watcher() {
     local number=$1
     local port=$((base_port + number - 1))
+    local playback=(--forward-only)
+    if ((number > 2)); then
+        playback=(--low-latency --port "$port" --no-open)
+    fi
     "$indra_bin" watch \
         --ticket "$host_ticket" \
         --relay-mode disabled \
         --capacity 1 \
-        --port "$port" \
-        --no-open \
+        "${playback[@]}" \
         >"$log_dir/watcher-$number.log" 2>&1 &
     local watcher_pid=$!
     pids+=("$watcher_pid")
-    printf '  watcher %d: pid=%d requested_port=%d\n' "$number" "$watcher_pid" "$port"
+    printf '  watcher %d: pid=%d %s\n' "$number" "$watcher_pid" "${playback[*]}"
 }
 
-# The gap is longer than the five-second announce interval. This makes the
-# expected two-level topology repeatable while still relying on automatic
-# candidate selection rather than pinned parent tickets.
+# Stagger the joins, but exercise discovery before the next periodic heartbeat.
 start_watcher 1
 sleep "$startup_gap"
 start_watcher 2
@@ -131,6 +135,15 @@ for index in 3 4; do
     if ! grep -q 're-parented' "$log_dir/watcher-$index.log"; then
         tail -n 80 "$log_dir/watcher-$index.log" >&2
         fail "watcher $index did not re-parent away from the full host"
+    fi
+    if ! grep -q 'frame baseline set' "$log_dir/watcher-$index.log"; then
+        fail "watcher $index did not receive media"
+    fi
+done
+
+for index in 1 2; do
+    if grep -q '^playback:' "$log_dir/watcher-$index.log"; then
+        fail "forward-only watcher $index started a player"
     fi
 done
 

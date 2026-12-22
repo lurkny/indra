@@ -2,13 +2,14 @@
 //! from gossip-learned candidates, and healing on parent loss.
 //!
 //! One [`TreeNode`] task owns the watcher's tree state. It consumes decoded
-//! control messages from the gossip pump. Every [`ANNOUNCE_INTERVAL`] it
+//! control messages from the gossip pump. Disconnected watchers react to
+//! announcements immediately. Every [`ANNOUNCE_INTERVAL`] a watcher
 //! expires candidates, re-evaluates its parent, and announces itself. When
 //! the upstream task ends (parent loss), it selects a new parent and
 //! prefers the grandparent if known.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,11 +24,11 @@ use indra_core::{
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_gossip::api::GossipSender;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time};
 use tracing::{info, warn};
 
 use crate::{
-    data_plane::{Distributor, Upstream},
+    data_plane::{Distributor, Upstream, VideoProgress},
     web::LiveState,
 };
 
@@ -35,6 +36,17 @@ use crate::{
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Drop a candidate if it does not re-announce within this window.
 pub(crate) const CANDIDATE_TTL: Duration = Duration::from_secs(15);
+const MIN_RETRY: Duration = Duration::from_millis(150);
+const MAX_RETRY: Duration = Duration::from_secs(2);
+const OFFER_INTERVAL: Duration = Duration::from_secs(1);
+const RECOVERY_CHECK: Duration = Duration::from_millis(200);
+const BACKUP_AFTER: Duration = Duration::from_secs(2);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum TreeEvent {
+    Message(ControlMessage),
+    NeighborUp,
+}
 
 /// Produces a different nonce for each control-plane heartbeat.
 ///
@@ -86,12 +98,15 @@ struct Parent {
     id: EndpointId,
     depth: Option<u32>,
     upstream: JoinHandle<Result<()>>,
+    progress: VideoProgress,
 }
 
 /// A dial and subscription may run alongside an existing parent.
 struct PendingParent {
     id: EndpointId,
     initial: bool,
+    started: time::Instant,
+    recovery: bool,
     attempt: JoinHandle<Result<Upstream>>,
 }
 
@@ -109,6 +124,7 @@ pub struct TreeNode {
     sender: GossipSender,
     distributor: Arc<Distributor>,
     table: CandidateTable,
+    paths: crate::network::NetworkPaths,
     self_id: EndpointId,
     root: EndpointId,
     /// Pinned parent from `--parent-ticket`. Disables selection and healing.
@@ -118,8 +134,14 @@ pub struct TreeNode {
     initial_addr: EndpointAddr,
     parent: Option<Parent>,
     pending: Option<PendingParent>,
+    /// Back off ticket retries without delaying newly discovered alternatives.
+    retry_at: time::Instant,
+    retry_delay: Duration,
+    cooldown: HashMap<EndpointId, time::Instant>,
+    last_request: Option<time::Instant>,
+    last_offer: Option<time::Instant>,
     /// Local playback state initialized by the subscription handshake.
-    live: Arc<LiveState>,
+    live: Option<Arc<LiveState>>,
     heartbeat_nonce: HeartbeatNonce,
 }
 
@@ -142,7 +164,7 @@ impl TreeNode {
         root: EndpointId,
         initial_addr: EndpointAddr,
         pinned: Option<EndpointAddr>,
-        live: Arc<LiveState>,
+        live: impl Into<Option<Arc<LiveState>>>,
     ) -> Self {
         let self_id = endpoint.id();
         let heartbeat_nonce = HeartbeatNonce::new(&self_id);
@@ -151,29 +173,45 @@ impl TreeNode {
             sender,
             distributor,
             table: CandidateTable::default(),
+            paths: Default::default(),
             self_id,
             root,
             pinned,
             initial_addr,
             parent: None,
             pending: None,
-            live,
+            retry_at: time::Instant::now(),
+            retry_delay: MIN_RETRY,
+            cooldown: HashMap::new(),
+            last_request: None,
+            last_offer: None,
+            live: live.into(),
             heartbeat_nonce,
         }
     }
 
-    pub async fn run(mut self, mut events: mpsc::Receiver<ControlMessage>) {
+    pub fn with_paths(mut self, paths: crate::network::NetworkPaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub async fn run(mut self, mut events: mpsc::Receiver<TreeEvent>) {
         self.connect_initial();
         let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
+        let mut recovery = time::interval(RECOVERY_CHECK);
+        recovery.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 maybe_msg = events.recv() => {
                     match maybe_msg {
-                        Some(msg) => self.handle_control(msg),
+                        Some(TreeEvent::Message(msg)) => self.handle_control(msg).await,
+                        Some(TreeEvent::NeighborUp) => self.on_neighbor_up().await,
                         None => break,
                     }
                 }
                 _ = tick.tick() => self.on_tick().await,
+                _ = recovery.tick(), if self.pinned.is_none() => self.check_recovery(),
+                _ = time::sleep_until(self.retry_at), if self.disconnected() => self.retry(),
                 result = wait_for_task(self.pending.as_mut().map(|p| &mut p.attempt)) => {
                     self.finish_subscription(result.flatten()).await;
                 }
@@ -187,6 +225,26 @@ impl TreeNode {
         }
     }
 
+    fn disconnected(&self) -> bool {
+        self.parent.is_none() && self.pending.is_none()
+    }
+
+    fn retry(&mut self) {
+        if self.pinned.is_none() {
+            self.try_select_and_connect(ORPHAN_DEPTH, None);
+        }
+        if self.pending.is_none() {
+            // The root can restart before gossip has discovered it again.
+            self.connect_initial();
+        }
+    }
+
+    fn defer_retry(&mut self, id: EndpointId) {
+        self.retry_at = time::Instant::now() + self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY);
+        self.cooldown.insert(id, self.retry_at);
+    }
+
     fn connect_initial(&mut self) {
         let target = self.pinned.as_ref().unwrap_or(&self.initial_addr).clone();
         self.start_subscription(target, true);
@@ -195,6 +253,7 @@ impl TreeNode {
     fn start_subscription(&mut self, target: EndpointAddr, initial: bool) {
         debug_assert!(self.pending.is_none());
         let endpoint = self.endpoint.clone();
+        let recovery = self.parent.as_ref().is_some_and(|p| p.progress.stalled());
         let subscribe = Subscribe {
             root: self.root,
             epoch: 0,
@@ -202,11 +261,53 @@ impl TreeNode {
         self.pending = Some(PendingParent {
             id: target.id,
             initial,
+            recovery,
+            started: time::Instant::now(),
             attempt: tokio::spawn(async move {
-                let conn = endpoint.connect(target, STREAM_ALPN).await?;
-                Upstream::subscribe(conn, subscribe).await
+                let conn = time::timeout(DIAL_TIMEOUT, endpoint.connect(target, STREAM_ALPN))
+                    .await
+                    .context("parent dial timed out")??;
+                let mut upstream = Upstream::subscribe(conn, subscribe).await?;
+                if recovery {
+                    time::timeout(DIAL_TIMEOUT, upstream.confirm_video())
+                        .await
+                        .context("backup sent no video")??;
+                }
+                Ok(upstream)
             }),
         });
+    }
+
+    fn check_recovery(&mut self) {
+        if let Some(pending) = &self.pending {
+            if pending.recovery && self.parent.as_ref().is_some_and(|p| !p.progress.stalled()) {
+                // The original path resumed. Release the backup's slot now.
+                pending.attempt.abort();
+                self.pending = None;
+                return;
+            }
+            // A dead dial or stalled handshake must not monopolize a join.
+            // Keep waiting if no other eligible peer is known.
+            if self.parent.is_none()
+                && pending.started.elapsed() >= BACKUP_AFTER
+                && !pending.attempt.is_finished()
+                && let Some(id) = self.select_candidate(ORPHAN_DEPTH, None)
+            {
+                let old = self.pending.take().unwrap();
+                old.attempt.abort();
+                self.defer_retry(old.id);
+                self.start_subscription(id.into(), false);
+            }
+        } else if let Some(parent) = &self.parent
+            && parent.progress.stalled()
+        {
+            // A sibling with a working path is also a viable replacement.
+            // Keep receiving on the old path throughout the probe.
+            self.try_select_and_connect(
+                parent.depth.unwrap_or(ORPHAN_DEPTH).saturating_add(1),
+                None,
+            );
+        }
     }
 
     fn on_rejected(&mut self, id: EndpointId, err: anyhow::Error) {
@@ -216,6 +317,18 @@ impl TreeNode {
 
     async fn finish_subscription(&mut self, result: Result<Upstream>) {
         let pending = self.pending.take().expect("a subscription just completed");
+        let id = pending.id;
+        self.install_subscription(pending, result).await;
+        // Includes cases where the route became invalid during the handshake.
+        if self.disconnected() {
+            self.defer_retry(id);
+            if self.pinned.is_none() {
+                self.try_select_and_connect(ORPHAN_DEPTH, None);
+            }
+        }
+    }
+
+    async fn install_subscription(&mut self, pending: PendingParent, result: Result<Upstream>) {
         let id = pending.id;
         let upstream = match result {
             Ok(upstream) => upstream,
@@ -237,11 +350,16 @@ impl TreeNode {
             let Some(depth) = candidate.depth.checked_add(1) else {
                 return;
             };
-            if self
-                .parent
-                .as_ref()
-                .and_then(|p| p.depth)
-                .is_some_and(|current| depth >= current)
+            let keep_parent = self.parent.as_ref().is_some_and(|p| {
+                if pending.recovery {
+                    !p.progress.stalled() || p.depth.is_some_and(|d| candidate.depth > d)
+                } else {
+                    p.depth.is_some_and(|current| {
+                        !self.paths.snapshot().prefers(p.id, current, candidate)
+                    })
+                }
+            });
+            if keep_parent
                 || self.distributor.child_ids().contains(&id)
                 || self.table.creates_cycle(candidate, &self.self_id)
             {
@@ -249,7 +367,7 @@ impl TreeNode {
             }
             Some(depth)
         };
-        if let Err(err) = upstream.install_playback(&self.live) {
+        if let Err(err) = upstream.prepare(&self.distributor, self.live.as_deref()) {
             self.on_rejected(id, err);
             return;
         }
@@ -260,11 +378,14 @@ impl TreeNode {
             old.upstream.abort();
             let _ = old.upstream.await;
         }
+        let (upstream, progress) = upstream.start(self.distributor.clone());
         self.parent = Some(Parent {
             id,
             depth,
-            upstream: upstream.start(self.distributor.clone()),
+            upstream,
+            progress,
         });
+        self.retry_delay = MIN_RETRY;
         if pending.initial {
             info!(parent = %id, pinned = self.pinned.is_some(), "connected to initial parent");
         } else {
@@ -278,6 +399,7 @@ impl TreeNode {
             return;
         };
         let lost = parent.id;
+        self.defer_retry(lost);
         info!(%lost, "parent lost");
         let grandparent = self.table.get(&lost).and_then(|c| c.parent);
         self.broadcast(&ControlMessage::ParentDown {
@@ -308,37 +430,54 @@ impl TreeNode {
             warn!("gossip join_peers failed: {err}");
         }
 
-        if self.pending.is_none() {
-            if let Some(parent) = &self.parent {
-                if self.pinned.is_none()
-                    && let Some(depth) = parent.depth
-                    && depth >= 2
-                {
-                    // Switch only if the new parent is strictly closer to the root.
-                    self.try_select_and_connect(depth - 1, None);
-                }
-            } else if self.pinned.is_some() {
-                self.connect_initial();
-            } else {
-                self.try_select_and_connect(ORPHAN_DEPTH, None);
-            }
+        if self.pending.is_none()
+            && self.pinned.is_none()
+            && let Some(depth) = self.parent.as_ref().and_then(|p| p.depth)
+            && depth >= 2
+        {
+            // Switch only if the new parent is strictly closer to the root.
+            self.try_select_and_connect(depth - 1, None);
         }
         self.announce_now().await;
     }
 
-    fn try_select_and_connect(&mut self, max_depth: u32, preferred: Option<EndpointId>) {
+    fn select_candidate(
+        &mut self,
+        max_depth: u32,
+        preferred: Option<EndpointId>,
+    ) -> Option<EndpointId> {
         let mut exclude: HashSet<EndpointId> = self.distributor.child_ids().into_iter().collect();
+        let now = time::Instant::now();
+        self.cooldown.retain(|_, until| *until > now);
+        exclude.extend(self.cooldown.keys().copied());
         exclude.extend(self.parent.as_ref().map(|p| p.id));
-        if let Some(id) =
-            self.table
-                .select_parent(&self.self_id, max_depth, &exclude, preferred.as_ref())
+        exclude.extend(self.pending.as_ref().map(|p| p.id));
+        let paths = self.paths.snapshot();
+        let id = self.table.select_parent_with_paths(
+            &self.self_id,
+            max_depth,
+            &exclude,
+            preferred.as_ref(),
+            &paths,
+        )?;
+        if let Some(parent) = &self.parent
+            && !parent.progress.stalled()
+            && let Some(depth) = parent.depth
+            && !paths.prefers(parent.id, depth, self.table.get(&id)?)
         {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn try_select_and_connect(&mut self, max_depth: u32, preferred: Option<EndpointId>) {
+        if let Some(id) = self.select_candidate(max_depth, preferred) {
             info!(parent = %id, "selected parent candidate");
             self.start_subscription(id.into(), false);
         }
     }
 
-    fn handle_control(&mut self, msg: ControlMessage) {
+    async fn handle_control(&mut self, msg: ControlMessage) {
         match msg {
             ControlMessage::Announce {
                 endpoint_id,
@@ -350,6 +489,11 @@ impl TreeNode {
                 if endpoint_id == self.self_id {
                     return;
                 }
+                let new_orphan = depth == ORPHAN_DEPTH
+                    && self
+                        .table
+                        .get(&endpoint_id)
+                        .is_none_or(|c| c.depth != ORPHAN_DEPTH);
                 self.table
                     .upsert(endpoint_id, capacity, depth, parent, Instant::now());
                 // Track the parent's depth so ours stays correct as the tree
@@ -364,6 +508,23 @@ impl TreeNode {
                         parent.depth = Some(new_depth);
                     }
                 }
+                if depth < ORPHAN_DEPTH
+                    && capacity > 0
+                    && self.disconnected()
+                    && self.pinned.is_none()
+                {
+                    self.try_select_and_connect(ORPHAN_DEPTH, None);
+                } else if new_orphan
+                    && self.available_slots() > 0
+                    && self
+                        .last_offer
+                        .is_none_or(|t| t.elapsed() >= OFFER_INTERVAL)
+                {
+                    // A joining peer may not be our direct gossip neighbor.
+                    // Only connected peers reply, so offers never trigger offers.
+                    self.last_offer = Some(time::Instant::now());
+                    self.announce_now().await;
+                }
             }
             ControlMessage::ParentDown {
                 endpoint_id,
@@ -372,6 +533,37 @@ impl TreeNode {
                 info!(%endpoint_id, %parent, "peer reports parent down");
                 self.table.remove(&parent);
             }
+        }
+    }
+
+    fn available_slots(&self) -> u32 {
+        // Do not direct new viewers to a peer that is waiting for media.
+        match &self.parent {
+            Some(parent)
+                if parent.depth.is_some_and(|depth| depth < ORPHAN_DEPTH)
+                    && !parent.progress.stalled() =>
+            {
+                self.distributor.available()
+            }
+            _ => 0,
+        }
+    }
+
+    async fn on_neighbor_up(&mut self) {
+        if self.parent.is_none()
+            && self.pinned.is_none()
+            && self
+                .last_request
+                .is_none_or(|t| t.elapsed() >= OFFER_INTERVAL)
+        {
+            // The initial heartbeat may predate the first gossip connection.
+            self.last_request = Some(time::Instant::now());
+            self.announce_now().await;
+        } else if self.available_slots() > 0
+            && let Ok(message) = control::encode(&self.announcement())
+            && let Err(err) = self.sender.broadcast_neighbors(message.into()).await
+        {
+            warn!("neighbor announcement failed: {err}");
         }
     }
 
@@ -386,7 +578,7 @@ impl TreeNode {
         let heartbeat_nonce = self.heartbeat_nonce.take();
         ControlMessage::Announce {
             endpoint_id: self.self_id,
-            capacity: self.distributor.available(),
+            capacity: self.available_slots(),
             depth,
             parent: self.parent.as_ref().map(|p| p.id),
             heartbeat_nonce,
@@ -444,6 +636,168 @@ mod tests {
             matches!(node.announcement(), ControlMessage::Announce {parent, depth, ..}
             if parent == expected && depth == hops)
         );
+    }
+
+    async fn disconnected_node(root: EndpointId) -> Result<TreeNode> {
+        let watcher = test_endpoint().await?;
+        let gossip = Gossip::builder().spawn(watcher.clone());
+        let topic = TopicId::from_bytes(control::control_topic(&root));
+        let (sender, _receiver) = gossip.subscribe(topic, vec![]).await?.split();
+        Ok(TreeNode::new(
+            watcher,
+            sender,
+            Arc::new(Distributor::new(root, 1)),
+            root,
+            root.into(),
+            None,
+            None,
+        ))
+    }
+
+    fn announce(id: EndpointId, root: EndpointId, capacity: u32) -> ControlMessage {
+        ControlMessage::Announce {
+            endpoint_id: id,
+            capacity,
+            depth: 1,
+            parent: Some(root),
+            heartbeat_nonce: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn announcements_and_rejections_drive_selection_without_a_tick() -> Result<()> {
+        let root = iroh::SecretKey::generate().public();
+        let first = iroh::SecretKey::generate().public();
+        let second = iroh::SecretKey::generate().public();
+        let mut node = disconnected_node(root).await?;
+        node.handle_control(announce(first, root, 0)).await;
+        assert!(node.disconnected());
+        node.handle_control(announce(first, root, 1)).await;
+        node.handle_control(announce(second, root, 2)).await;
+        assert_eq!(node.pending.as_ref().unwrap().id, first);
+        node.pending.as_ref().unwrap().attempt.abort();
+        complete(&mut node).await;
+        assert_eq!(node.pending.as_ref().unwrap().id, second);
+        node.pending.as_ref().unwrap().attempt.abort();
+        complete(&mut node).await;
+        assert!(node.disconnected());
+
+        // A stale advertisement cannot cancel a failed peer's cooldown.
+        node.handle_control(announce(first, root, 1)).await;
+        assert!(node.disconnected());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_retries_back_off_and_ignore_alternatives() -> Result<()> {
+        let root = iroh::SecretKey::generate().public();
+        let pinned = iroh::SecretKey::generate().public();
+        let mut node = disconnected_node(root).await?;
+        node.pinned = Some(pinned.into());
+        node.handle_control(announce(iroh::SecretKey::generate().public(), root, 1))
+            .await;
+        assert!(node.disconnected());
+        let mut expected = MIN_RETRY;
+        for _ in 0..6 {
+            node.retry();
+            assert_eq!(node.pending.as_ref().unwrap().id, pinned);
+            node.pending.as_ref().unwrap().attempt.abort();
+            complete(&mut node).await;
+            assert!(node.disconnected());
+            assert_eq!(node.retry_at - time::Instant::now(), expected);
+            time::advance(expected).await;
+            expected = (expected * 2).min(MAX_RETRY);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_join_rotates_only_when_an_alternative_exists() -> Result<()> {
+        let root = iroh::SecretKey::generate().public();
+        let mut node = disconnected_node(root).await?;
+        node.pending = Some(PendingParent {
+            id: root,
+            initial: true,
+            started: time::Instant::now() - BACKUP_AFTER,
+            recovery: false,
+            attempt: tokio::spawn(std::future::pending()),
+        });
+        node.check_recovery();
+        assert_eq!(node.pending.as_ref().unwrap().id, root);
+        let backup = iroh::SecretKey::generate().public();
+        node.handle_control(announce(backup, root, 1)).await;
+        node.check_recovery();
+        assert_eq!(node.pending.as_ref().unwrap().id, backup);
+        assert!(node.cooldown.contains_key(&root));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_parent_switch_waits_for_a_video_frame_and_preserves_it() -> Result<()> {
+        time::timeout(Duration::from_secs(8), async {
+            let host = test_endpoint().await?;
+            let backup = test_endpoint().await?;
+            let root = host.id();
+            let mut node = disconnected_node(root).await?;
+            let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+            lookup.add_endpoint_info(backup.addr());
+            node.endpoint.address_lookup()?.add(lookup);
+            let mut frames = node.distributor.subscribe();
+            node.start_subscription(host.addr(), true);
+            let original = accept_subscription(&host, root).await?;
+            let mut original_media = respond(&original, root).await?;
+            complete(&mut node).await;
+            node.handle_control(announce(backup.id(), root, 1)).await;
+            node.check_recovery();
+            assert!(node.pending.is_none());
+
+            time::pause();
+            time::advance(Duration::from_secs(3)).await;
+            time::resume();
+            node.check_recovery();
+            assert!(node.pending.as_ref().unwrap().recovery);
+            let replacement = accept_subscription(&backup, root).await?;
+            let _silent = respond(&replacement, root).await?;
+            let resumed = Frame {
+                seq: 0,
+                timestamp_ms: 0,
+                stream: Stream::Video,
+                payload: crate::source::synthetic_payload(0, 8),
+            };
+            original_media.write_all(&resumed.encode()).await?;
+            assert_eq!(frames.recv().await?, (42, resumed.encode()));
+            node.check_recovery();
+            assert!(node.pending.is_none());
+            assert_parent(&mut node, Some(root), 1);
+            replacement.closed().await;
+
+            time::pause();
+            time::advance(Duration::from_secs(3)).await;
+            time::resume();
+            node.check_recovery();
+            let replacement = accept_subscription(&backup, root).await?;
+            let mut media = respond(&replacement, root).await?;
+            let mut frame = Frame {
+                seq: 1,
+                timestamp_ms: 100,
+                stream: Stream::Audio,
+                payload: crate::source::synthetic_payload(1, 8),
+            };
+            media.write_all(&frame.encode()).await?;
+            assert!(
+                time::timeout(Duration::from_millis(30), complete(&mut node))
+                    .await
+                    .is_err()
+            );
+            assert_parent(&mut node, Some(root), 1);
+            frame.stream = Stream::Video;
+            media.write_all(&frame.encode()).await?;
+            complete(&mut node).await;
+            assert_parent(&mut node, Some(backup.id()), 2);
+            assert_eq!(frames.recv().await?, (42, frame.encode()));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     #[tokio::test]

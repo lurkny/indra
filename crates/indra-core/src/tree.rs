@@ -6,6 +6,7 @@
 //! table, so unit tests need no networking.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
@@ -26,6 +27,67 @@ pub struct Candidate {
     pub depth: u32,
     pub parent: Option<EndpointId>,
     pub last_seen: Instant,
+}
+
+/// Local estimates for active paths. These are never sent over gossip.
+/// The costs are ranking weights, not estimates of end-to-end latency.
+#[derive(Debug, Default)]
+pub struct PathMeasurements {
+    costs: HashMap<EndpointId, u64>,
+}
+
+impl PathMeasurements {
+    /// Use 10 ms RTT buckets so that ordinary jitter does not decide ties.
+    /// A relay costs about one additional hop. Sent-byte loss is a local
+    /// congestion signal. Ignore tiny samples and cap its influence at 10%.
+    pub fn record(
+        &mut self,
+        peer: EndpointId,
+        rtt: Duration,
+        relayed: bool,
+        sent_bytes: u64,
+        lost_bytes: u64,
+    ) {
+        let latency = (rtt.as_millis().min(1000) as u64) / 10;
+        let loss = if sent_bytes >= 32 * 1024 {
+            ((u128::from(lost_bytes) * 100 / u128::from(sent_bytes)).min(10)) as u64
+        } else {
+            0
+        };
+        self.costs
+            .insert(peer, latency + 3 * u64::from(relayed) + 2 * loss);
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.costs.contains_key(id)
+    }
+
+    /// Each upstream hop costs three RTT buckets. An unknown last hop
+    /// gets a neutral estimate of five buckets. When all paths are unknown
+    /// this preserves the original depth, free slots and endpoint ID order.
+    fn score(&self, peer: &EndpointId, parent_depth: u32) -> u64 {
+        3 * u64::from(parent_depth) + self.costs.get(peer).copied().unwrap_or(5)
+    }
+
+    /// An active watcher may move only closer to the root. If both paths
+    /// are known, require an improvement of at least two buckets to switch.
+    /// `watcher_depth` is the depth of the watcher itself, not its parent.
+    #[must_use]
+    pub fn prefers(
+        &self,
+        current_parent: EndpointId,
+        watcher_depth: u32,
+        candidate: &Candidate,
+    ) -> bool {
+        let parent_depth = watcher_depth.saturating_sub(1);
+        candidate.id != current_parent
+            && candidate.depth < parent_depth
+            && (!self.contains(&current_parent)
+                || !self.contains(&candidate.id)
+                || self.score(&candidate.id, candidate.depth) + 2
+                    <= self.score(&current_parent, parent_depth))
+    }
 }
 
 /// In-memory table of parent candidates, keyed by endpoint id.
@@ -111,6 +173,27 @@ impl CandidateTable {
         exclude: &HashSet<EndpointId>,
         preferred: Option<&EndpointId>,
     ) -> Option<EndpointId> {
+        self.select_parent_with_paths(
+            self_id,
+            max_depth,
+            exclude,
+            preferred,
+            &PathMeasurements::default(),
+        )
+    }
+
+    /// Applies the eligibility and recovery preferences of [`Self::select_parent`],
+    /// then ranks paths by local network conditions and depth. Ties preserve
+    /// the original depth, capacity and endpoint ID order.
+    #[must_use]
+    pub fn select_parent_with_paths(
+        &self,
+        self_id: &EndpointId,
+        max_depth: u32,
+        exclude: &HashSet<EndpointId>,
+        preferred: Option<&EndpointId>,
+        paths: &PathMeasurements,
+    ) -> Option<EndpointId> {
         let eligible = |c: &Candidate| {
             &c.id != self_id
                 && !exclude.contains(&c.id)
@@ -128,11 +211,13 @@ impl CandidateTable {
         self.entries
             .values()
             .filter(|c| eligible(c))
-            .min_by(|a, b| {
-                a.depth
-                    .cmp(&b.depth)
-                    .then(b.available.cmp(&a.available))
-                    .then(a.id.cmp(&b.id))
+            .min_by_key(|c| {
+                (
+                    paths.score(&c.id, c.depth),
+                    c.depth,
+                    Reverse(c.available),
+                    c.id,
+                )
             })
             .map(|c| c.id)
     }
@@ -241,6 +326,73 @@ mod tests {
         let exclude = HashSet::from([id(2)]);
         let selected = table.select_parent(&id(SELF), ORPHAN_DEPTH, &exclude, Some(&id(2)));
         assert_eq!(selected, Some(id(1)));
+    }
+
+    #[test]
+    fn faster_path_can_outweigh_an_extra_hop_but_not_eligibility() {
+        let table = table_with(
+            Instant::now(),
+            &[
+                (1, 5, 1, None),
+                (2, 1, 2, None),
+                (3, 9, 0, Some(SELF)), // cycle
+                (4, 0, 0, None),       // full
+                (5, 9, 0, None),       // excluded
+            ],
+        );
+        let select = |paths: &PathMeasurements, max_depth, preferred| {
+            table.select_parent_with_paths(
+                &id(SELF),
+                max_depth,
+                &HashSet::from([id(5)]),
+                preferred,
+                paths,
+            )
+        };
+        let mut paths = PathMeasurements::default();
+        assert_eq!(select(&paths, ORPHAN_DEPTH, None), Some(id(1)));
+        paths.record(id(1), Duration::from_millis(130), false, 0, 0);
+        for n in 2..=5 {
+            paths.record(id(n), Duration::from_millis(5), false, 0, 0);
+        }
+        assert_eq!(select(&paths, ORPHAN_DEPTH, None), Some(id(2)));
+        assert_eq!(select(&paths, 2, None), Some(id(1)));
+        // Recovery preference still applies to eligible grandparents.
+        let preferred = id(1);
+        assert_eq!(select(&paths, ORPHAN_DEPTH, Some(&preferred)), Some(id(1)));
+    }
+
+    #[test]
+    fn relay_and_sustained_loss_break_ties_but_tiny_samples_do_not() {
+        let table = table_with(Instant::now(), &[(1, 6, 1, None), (2, 1, 1, None)]);
+        let select = |paths: &PathMeasurements| {
+            table.select_parent_with_paths(&id(SELF), ORPHAN_DEPTH, &HashSet::new(), None, paths)
+        };
+        let mut paths = PathMeasurements::default();
+        let rtt = Duration::from_millis(10);
+        paths.record(id(2), Duration::from_millis(19), false, 0, 0);
+        paths.record(id(1), rtt, false, 1000, 500);
+        assert_eq!(select(&paths), Some(id(1)));
+        paths.record(id(1), rtt, true, 0, 0);
+        assert_eq!(select(&paths), Some(id(2)));
+        paths.record(id(1), rtt, false, 100_000, 2000);
+        assert_eq!(select(&paths), Some(id(2)));
+    }
+
+    #[test]
+    fn switch_requires_a_shallower_route_and_a_clear_improvement() {
+        let table = table_with(Instant::now(), &[(1, 5, 1, None), (2, 1, 2, None)]);
+        let mut paths = PathMeasurements::default();
+        let candidate = table.get(&id(1)).unwrap();
+        assert!(!paths.prefers(id(2), 2, candidate));
+        assert!(paths.prefers(id(2), 3, candidate));
+        paths.record(id(2), Duration::from_millis(4), false, 0, 0);
+        paths.record(id(1), Duration::from_millis(4), true, 0, 0);
+        assert!(!paths.prefers(id(2), 3, candidate));
+        paths.record(id(1), Duration::from_millis(25), false, 0, 0);
+        assert!(!paths.prefers(id(2), 3, candidate));
+        paths.record(id(1), Duration::from_millis(12), false, 0, 0);
+        assert!(paths.prefers(id(2), 3, candidate));
     }
 
     #[test]

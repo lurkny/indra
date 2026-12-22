@@ -15,29 +15,109 @@
 <h1>indra live</h1>
 <video id="v" controls autoplay muted playsinline></video>
 <p id="status"></p>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
 <script>
 const video = document.getElementById('v');
 const status = document.getElementById('status');
-const src = '/stream.m3u8';
+const lowLatency = INDRA_LOW_LATENCY;
 video.addEventListener('playing', () => { status.textContent = 'playing'; });
 video.addEventListener('waiting', () => { status.textContent = 'buffering…'; });
 video.addEventListener('error', () => {
   status.textContent = 'video error: ' + (video.error ? video.error.message || video.error.code : 'unknown');
 });
-if (window.Hls && Hls.isSupported()) {
+
+function waitFor(target, event) {
+  return new Promise((resolve, reject) => {
+    function finish(e) {
+      target.removeEventListener(event, finish);
+      target.removeEventListener('error', finish);
+      if (e.type === event) resolve();
+      else reject(new Error('Playback failed'));
+    }
+    target.addEventListener(event, finish);
+    target.addEventListener('error', finish);
+  });
+}
+
+async function playHls() {
+  const src = '/stream.m3u8';
+  // The fast player works offline. Only fetch hls.js when HLS needs it.
+  const script = document.createElement('script');
+  script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1';
+  const loaded = waitFor(script, 'load');
+  document.head.appendChild(script);
+  await loaded.catch(() => {});
+  if (!window.Hls || !Hls.isSupported()) {
+    if (!video.canPlayType('application/vnd.apple.mpegurl')) throw new Error('HLS is unavailable.');
+    video.src = src;
+    return;
+  }
   const hls = new Hls({ liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5 });
   hls.loadSource(src);
   hls.attachMedia(video);
   hls.on(Hls.Events.ERROR, (_event, data) => {
     status.textContent = 'hls.js: ' + data.details;
   });
-} else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-  // Safari native HLS.
-  video.src = src;
-} else {
-  status.textContent = 'HLS is not supported in this browser.';
 }
+
+// Read one append at a time. A slow decoder applies backpressure to fetch
+// instead of growing an unbounded queue of fragments in JavaScript.
+async function playLive() {
+  const response = await fetch('/live.mp4', { cache: 'no-store' }).catch(() => null);
+  if (!response || response.status === 503) return;
+  const reader = response.body.getReader();
+  const media = new MediaSource();
+  const url = URL.createObjectURL(media);
+  try {
+    const type = response.headers.get('Content-Type');
+    if (!response.ok || !MediaSource.isTypeSupported(type)) throw new Error('Unsupported codec');
+    const opened = waitFor(media, 'sourceopen');
+    video.src = url;
+    await opened;
+    const buffer = media.addSourceBuffer(type);
+    for (;;) {
+      const result = await reader.read().catch(() => null);
+      if (!result || result.done) return;
+      buffer.appendBuffer(result.value);
+      await waitFor(buffer, 'updateend');
+      if (video.error) throw new Error('Cannot decode this stream');
+      const ranges = buffer.buffered;
+      if (!ranges.length) continue;
+      const last = ranges.length - 1;
+      const end = ranges.end(last);
+      // Late joins can start far from timestamp zero. Keep a short cushion
+      // after a stall and periodically discard old samples, even when paused.
+      if (video.currentTime < ranges.start(last) || (!video.paused && end - video.currentTime > 0.8)) {
+        video.currentTime = Math.max(ranges.start(last), end - 0.25);
+      }
+      if (end - ranges.start(0) > 20) {
+        buffer.remove(0, end - 10);
+        await waitFor(buffer, 'updateend');
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function start() {
+  if (lowLatency && window.MediaSource) {
+    // Each response contains exactly one continuous timeline. Reopen on
+    // encoder restarts or connection loss, and use HLS on decoder errors.
+    try {
+      for (;;) {
+        status.textContent = 'waiting for live video…';
+        await playLive();
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    } catch {
+      status.textContent = 'switching to HLS…';
+    }
+  }
+  await playHls();
+}
+
+start().catch(error => { status.textContent = error.message; });
 </script>
 </body>
 </html>

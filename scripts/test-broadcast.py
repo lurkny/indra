@@ -94,7 +94,24 @@ def check_media(player, epoch, segments, target):
     ], check=True, timeout=10)
 
 
-def broadcast(binary, scheme, folder):
+def check_parts(player, epoch, segments):
+    """Low-latency parts and full segments must contain identical media."""
+    body = get(player + "live.m3u8").decode()
+    assert f'URI="/init/{epoch}.mp4"' in body and "CAN-BLOCK-RELOAD=YES" in body
+    parts = re.findall(r'^#EXT-X-PART:.*URI="(/part/\d+/\d+\.m4s)"', body, re.MULTILINE)
+    base = player.rstrip("/")
+    for segment in segments:
+        number = Path(segment).stem
+        urls = [p for p in parts if p.startswith(f"/part/{number}/")]
+        assert len(urls) > 1, body
+        assert b"".join(get(base + p) for p in urls) == get(base + segment)
+    next_part = re.search(r'#EXT-X-PRELOAD-HINT:.*URI="/part/(\d+)/(\d+)\.m4s"', body)
+    msn, index = next_part.groups()
+    reload = get(f"{player}live.m3u8?_HLS_msn={msn}&_HLS_part={index}")
+    assert reload != body.encode() and b"#EXT-X-PART:" in reload
+
+
+def broadcast(binary, scheme, folder, video_options, low_latency):
     host_log = folder / "host.log"
     watch_log = folder / "watch.log"
     with process(host_log, binary, "host", "--key-file", folder / "host.key",
@@ -112,7 +129,8 @@ def broadcast(binary, scheme, folder):
         initial = status()
         assert initial["phase"] == "waiting" and initial["epoch"] is None
         with process(watch_log, binary, "watch", "--ticket", ticket,
-                     "--port", "0", "--relay-mode", "disabled", "--no-open") as watcher:
+                     "--port", "0", "--relay-mode", "disabled", "--no-open",
+                     *(["--low-latency"] if low_latency else [])) as watcher:
             player = printed(watch_log, "playback", watcher)
             last_epoch = 0
             for attempt in (1, 2):
@@ -120,8 +138,7 @@ def broadcast(binary, scheme, folder):
                 with process(folder / "encoder.log", "ffmpeg", "-nostdin", "-v", "error",
                              "-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
                              "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                             "-bf", "0", "-g", "30", "-sc_threshold", "0", "-c:a", "aac",
+                             *video_options, "-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac",
                              "-ac", "2", "-ar", "48000", "-f", "mpegts", url) as encoder:
                     def ready():
                         data = status()
@@ -139,6 +156,8 @@ def broadcast(binary, scheme, folder):
                     assert int(data["epoch"]) > last_epoch
                     assert len(data["children"]) == 1 and data["capacity"] == 2
                     last_epoch = int(data["epoch"])
+                    if low_latency:
+                        check_parts(player, data["epoch"], segments)
                     check_media(player, data["epoch"], segments, folder / "sample.mp4")
                     print(f"{scheme} broadcast {attempt} decoded both tracks, epoch {last_epoch}",
                           flush=True)
@@ -153,7 +172,15 @@ def broadcast(binary, scheme, folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="compiled indra executable")
+    parser.add_argument("--low-latency", action="store_true", help="also verify partial segments and blocking playlist reloads")
     args = parser.parse_args()
+    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True)
+    if re.search(r"\blibx264\b", encoders):
+        options = ["-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-sc_threshold", "0"]
+    elif "libopenh264" in encoders:
+        options = ["-c:v", "libopenh264", "-b:v", "500k"]
+    else:
+        parser.error("FFmpeg must have libx264 or libopenh264")
     for transport in ("tcp", "srt"):
         with tempfile.TemporaryDirectory(prefix="indra-broadcast-") as directory:
-            broadcast(args.binary.resolve(), transport, Path(directory))
+            broadcast(args.binary.resolve(), transport, Path(directory), options, args.low_latency)

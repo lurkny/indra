@@ -12,6 +12,7 @@ mod dashboard;
 mod data_plane;
 mod fmp4;
 mod ingest;
+mod network;
 mod publisher;
 mod source;
 mod tree;
@@ -78,9 +79,8 @@ enum Command {
         /// Serve the local health and topology dashboard on 127.0.0.1 (0 picks a port).
         #[arg(long)]
         dashboard_port: Option<u16>,
-        /// Disable relays for local or LAN broadcasts.
-        #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
-        relay_mode: RelayModeArg,
+        #[command(flatten)]
+        network: NetworkOptions,
         /// Loop an Annex B file, or use - for live Annex B or MPEG-TS from stdin.
         /// With neither source nor listener the host generates a test pattern.
         #[arg(long)]
@@ -96,9 +96,8 @@ enum Command {
         /// data-plane parent.
         #[arg(long)]
         ticket: String,
-        /// Relay usage. `disabled` is useful for LAN-only development.
-        #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
-        relay_mode: RelayModeArg,
+        #[command(flatten)]
+        network: NetworkOptions,
         /// Ticket of another watcher to subscribe to instead of the host.
         /// Pins the parent and turns off automatic selection and healing.
         #[arg(long)]
@@ -107,14 +106,35 @@ enum Command {
         /// children as available capacity.
         #[arg(long, default_value_t = 4)]
         capacity: u32,
-        /// HTTP port for the local playback server (127.0.0.1 only). If
-        /// taken, an ephemeral port is used and printed.
-        #[arg(long, default_value_t = web::DEFAULT_PORT)]
-        port: u16,
-        /// Do not open the player page in a browser on startup.
-        #[arg(long)]
-        no_open: bool,
+        #[command(flatten)]
+        playback: PlaybackOptions,
     },
+}
+
+#[derive(clap::Args)]
+struct NetworkOptions {
+    /// Disable relays for local or LAN broadcasts.
+    #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
+    relay_mode: RelayModeArg,
+    /// Limit new children using this upload budget (kbit/s) and measured stream rate.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    upload_kbps: Option<u32>,
+}
+
+#[derive(clap::Args)]
+struct PlaybackOptions {
+    /// HTTP port on 127.0.0.1. If busy, use a free port and print its URL.
+    #[arg(long, default_value_t = web::DEFAULT_PORT)]
+    port: u16,
+    /// Do not open the player page in a browser on startup.
+    #[arg(long)]
+    no_open: bool,
+    /// Enable short media fragments for the browser and Low-Latency HLS.
+    #[arg(long)]
+    low_latency: bool,
+    /// Forward media without a local player, segmenter, or HTTP server.
+    #[arg(long, conflicts_with_all = ["low_latency", "port"])]
+    forward_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -160,7 +180,7 @@ async fn main() -> Result<()> {
             source,
             listen,
             dashboard_port,
-            relay_mode,
+            network,
             fps,
         } => {
             host(
@@ -169,26 +189,24 @@ async fn main() -> Result<()> {
                 source.as_deref(),
                 listen,
                 dashboard_port,
-                relay_mode,
+                network,
                 fps,
             )
             .await
         }
         Command::Watch {
             ticket,
-            relay_mode,
+            network,
             parent_ticket,
             capacity,
-            port,
-            no_open,
+            playback,
         } => {
             watch(
                 &ticket,
-                relay_mode,
+                network,
                 parent_ticket.as_deref(),
                 capacity,
-                port,
-                no_open,
+                playback,
             )
             .await
         }
@@ -201,7 +219,7 @@ async fn host(
     source_path: Option<&Path>,
     listen: Option<publisher::ListenAddr>,
     dashboard_port: Option<u16>,
-    relay_mode: RelayModeArg,
+    network: NetworkOptions,
     fps: u32,
 ) -> Result<()> {
     let listener = match listen {
@@ -211,7 +229,7 @@ async fn host(
     let secret_key = load_or_generate_key(key_file)?;
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
-        .relay_mode(relay_mode.into())
+        .relay_mode(network.relay_mode.into())
         .address_lookup(MdnsAddressLookup::builder())
         .bind()
         .await
@@ -219,7 +237,8 @@ async fn host(
     info!(id = %endpoint.id(), "endpoint bound");
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor = Arc::new(Distributor::new(endpoint.id(), capacity));
+    let distributor =
+        Arc::new(Distributor::new(endpoint.id(), capacity).with_upload_budget(network.upload_kbps));
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(
@@ -233,7 +252,7 @@ async fn host(
 
     // Wait for a home-relay connection so the ticket below has usable
     // addressing information.
-    if !matches!(relay_mode, RelayModeArg::Disabled) {
+    if !matches!(network.relay_mode, RelayModeArg::Disabled) {
         endpoint.online().await;
     }
     let ticket = EndpointTicket::new(endpoint.addr());
@@ -396,11 +415,10 @@ async fn run_source<S: FrameSource>(source: S, distributor: Arc<Distributor>) {
 
 async fn watch(
     ticket: &str,
-    relay_mode: RelayModeArg,
+    network: NetworkOptions,
     parent_ticket: Option<&str>,
     capacity: u32,
-    port: u16,
-    no_open: bool,
+    playback: PlaybackOptions,
 ) -> Result<()> {
     let ticket: EndpointTicket = ticket.parse().context("invalid ticket")?;
     let parent_ticket = parent_ticket
@@ -416,8 +434,10 @@ async fn watch(
         memory_lookup.add_endpoint_info(parent.endpoint_addr().clone());
     }
 
-    let relay_mode: RelayMode = relay_mode.into();
+    let relay_mode: RelayMode = network.relay_mode.into();
+    let paths = network::NetworkPaths::default();
     let endpoint = Endpoint::builder(presets::N0)
+        .hooks(paths.clone())
         .relay_mode(relay_mode.clone())
         .address_lookup(memory_lookup)
         .address_lookup(MdnsAddressLookup::builder())
@@ -427,7 +447,8 @@ async fn watch(
     info!(id = %endpoint.id(), "endpoint bound");
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor = Arc::new(Distributor::new(root, capacity));
+    let distributor =
+        Arc::new(Distributor::new(root, capacity).with_upload_budget(network.upload_kbps));
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(
@@ -439,31 +460,34 @@ async fn watch(
         .accept(iroh_ping::ALPN, iroh_ping::Ping::new())
         .spawn();
 
-    // Print our own ticket so other watchers can use us as their parent.
-    // Without relays there is nothing to wait for first.
-    if !matches!(relay_mode, RelayMode::Disabled) {
-        endpoint.online().await;
-    }
-    let own_ticket = EndpointTicket::new(endpoint.addr());
-    println!("watch ticket: {own_ticket}");
+    // Receiving from a known parent need not wait for our own relay address.
+    let mut tasks = tokio::task::JoinSet::new();
+    let local = endpoint.clone();
+    tasks.spawn(async move {
+        if !matches!(relay_mode, RelayMode::Disabled) {
+            local.online().await;
+        }
+        println!("watch ticket: {}", EndpointTicket::new(local.addr()));
+    });
 
     let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&root));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![root]).await?.split();
 
-    let live = LiveState::new();
-    let segmenter = tokio::spawn(web::run_segmenter(live.clone(), distributor.clone()));
-    let web_task = tokio::spawn({
-        let live = live.clone();
-        async move {
-            if let Err(err) = web::serve(live, port, no_open).await {
+    let live = (!playback.forward_only).then(|| {
+        let live = LiveState::with_low_latency(playback.low_latency);
+        tasks.spawn(web::run_segmenter(live.clone(), distributor.clone()));
+        let server = live.clone();
+        tasks.spawn(async move {
+            if let Err(err) = web::serve(server, playback.port, playback.no_open).await {
                 warn!("playback server failed: {err:#}");
             }
-        }
+        });
+        live
     });
 
     let (tx, rx) = mpsc::channel(64);
-    let pump = tokio::spawn(pump_gossip_events(receiver, tx));
+    tasks.spawn(pump_gossip_events(receiver, tx));
 
     // The tree node owns parent selection, healing, and our announcements.
     let node = tree::TreeNode::new(
@@ -474,8 +498,9 @@ async fn watch(
         ticket.endpoint_addr().clone(),
         parent_ticket.map(|t| t.endpoint_addr().clone()),
         live,
-    );
-    let tree_task = tokio::spawn(node.run(rx));
+    )
+    .with_paths(paths);
+    tasks.spawn(node.run(rx));
 
     tokio::signal::ctrl_c().await?;
     info!("shutting down");
@@ -483,22 +508,19 @@ async fn watch(
         .shutdown()
         .await
         .context("shut down protocol router")?;
-    pump.abort();
-    tree_task.abort();
-    segmenter.abort();
-    web_task.abort();
+    tasks.shutdown().await;
     Ok(())
 }
 
 /// Forwards decoded topology messages to the tree node.
-async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<ControlMessage>) {
+async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<tree::TreeEvent>) {
     use n0_future::StreamExt as _;
 
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
                 Ok(decoded) => {
-                    if tx.send(decoded).await.is_err() {
+                    if tx.send(tree::TreeEvent::Message(decoded)).await.is_err() {
                         return;
                     }
                 }
@@ -507,7 +529,12 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<Contr
                     "failed to decode control message: {err}"
                 ),
             },
-            Ok(Event::NeighborUp(id)) => info!(%id, "neighbor up"),
+            Ok(Event::NeighborUp(id)) => {
+                info!(%id, "neighbor up");
+                if tx.send(tree::TreeEvent::NeighborUp).await.is_err() {
+                    return;
+                }
+            }
             Ok(Event::NeighborDown(id)) => info!(%id, "neighbor down"),
             Ok(Event::Lagged) => warn!("gossip event stream lagged, messages dropped"),
             Err(err) => warn!("gossip error: {err}"),
@@ -569,5 +596,32 @@ fn load_or_generate_key(path: &Path) -> Result<SecretKey> {
             Ok(key)
         }
         Err(err) => Err(err).context(format!("failed to read key file {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarding_only_excludes_playback_options() {
+        let args = ["indra", "watch", "--ticket", "example", "--forward-only"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for option in ["--low-latency", "--port=8000", "--upload-kbps=0"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([option])).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "indra",
+                "watch",
+                "--ticket",
+                "example",
+                "--low-latency",
+                "--port=0",
+                "--no-open",
+                "--upload-kbps=8000"
+            ])
+            .is_ok()
+        );
     }
 }

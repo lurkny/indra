@@ -13,7 +13,7 @@ commands, encoder presets and playback checks.
 ```mermaid
 flowchart LR
     input["Media input<br/>synthetic / H.264 / MPEG-TS via stdin, TCP or SRT"]
-    browser["Local browser<br/>hls.js or native HLS"]
+    browser["Local browser<br/>Media Source Extensions or HLS"]
 
     subgraph control["Control plane — iroh-gossip topic"]
         topic(("SHA-256(seed + root identity)"))
@@ -89,7 +89,7 @@ flowchart TB
     subgraph core["indra-core crate — shared protocol and topology rules"]
         core_control["control.rs<br/>topic derivation<br/>ControlMessage encode/decode"]
         core_stream["stream.rs<br/>STREAM_ALPN, Subscribe,<br/>Frame and StreamHeader wire formats"]
-        core_tree["tree.rs<br/>CandidateTable<br/>deterministic parent selection"]
+        core_tree["tree.rs<br/>CandidateTable and PathMeasurements<br/>parent selection"]
     end
 
     subgraph binary["indra crate — executable runtime"]
@@ -99,9 +99,11 @@ flowchart TB
         ts["ts.rs<br/>MPEG-TS/PES demux<br/>ADTS/AAC splitting"]
         data["data_plane.rs<br/>Distributor + run_upstream<br/>QUIC subscribe/frame flow"]
         runtime_tree["tree.rs<br/>TreeNode announcements,<br/>selection and re-parenting"]
+        paths["network.rs<br/>iroh connection statistics"]
         web["web.rs<br/>segmenter, LiveState,<br/>local HLS HTTP server"]
         fmp4["fmp4.rs<br/>Annex B → AVCC<br/>init and media segments"]
-        player["player.html<br/>hls.js/native HLS client"]
+        player["player.html<br/>MSE and HLS client"]
+        parts["web/llhls.rs<br/>partial segments and playlist updates"]
     end
 
     main -->|"chooses / drives"| source
@@ -119,11 +121,13 @@ flowchart TB
     web -->|"subscribes to Distributor"| data
     web -->|"remuxes with"| fmp4
     web -->|"serves"| player
+    web --> parts
 
     main --> core_control
     main --> core_stream
     runtime_tree --> core_control
     runtime_tree --> core_tree
+    runtime_tree --> paths
     runtime_tree --> core_stream
     data --> core_stream
     source --> core_stream
@@ -163,7 +167,7 @@ sequenceDiagram
 
     H--xW: Parent connection ends or idles
     W->>G: ParentDown(Host)
-    W->>W: Select lowest-depth eligible candidate
+    W->>W: Rank eligible parents by path quality, depth and capacity
     W->>C: Continues serving after new upstream supplies frames
 ```
 
@@ -184,11 +188,44 @@ on every subscription, including late joins. Epoch zero in a request means
 The host changes its epoch on restart or codec changes. Forwarders end old
 subscriptions on an epoch change and propagate the new session after reconnecting.
 
+## Parent selection and recovery
+
+A watcher without a parent evaluates new announcements immediately. A rejected
+subscription triggers a search for another parent. Ticket retries use a delay
+of 150 ms to 2 seconds. The regular announcement interval remains five seconds.
+A fixed parent disables automatic selection.
+
+Each watcher samples existing QUIC connections. The score includes round-trip
+time, relay use, loss of transmitted bytes and tree depth. With no path data,
+the watcher prefers lower depth, then more free slots. An eligible grandparent
+has priority after a disconnect. The optional upload budget limits new children
+according to the measured bit rate. A stalled watcher advertises no free slots.
+
 During an opportunistic switch, the watcher continues forwarding from its
 current parent while it subscribes to the candidate. It rechecks the route
 and validates the session before retiring the old upstream. A rejected
 candidate leaves the current parent and playback intact. An accepted
 subscription in the same epoch preserves the playback timeline.
+
+The watcher also monitors the time since the last video frame. The stall
+threshold depends on frame rate, round-trip time and relay use. A watcher
+with a stalled parent can try a backup at the same depth. It waits for video
+from the backup before the switch. If the first parent resumes delivery, the
+watcher cancels the attempt.
+
+## Local playback
+
+The default player uses complete segments at `/stream.m3u8`. With
+`--low-latency`, the watcher creates fMP4 fragments of approximately 100 ms.
+The browser reads `/live.mp4` through Media Source Extensions. A new response
+starts with the initialization data and replays available fragments from the
+most recent keyframe in the current segment.
+
+The Low-Latency HLS endpoint at `/live.m3u8` supports partial segments, preload
+hints and blocking reloads with `_HLS_msn` and `_HLS_part`. All three endpoints
+use the same fragment bytes. The watcher builds each fragment outside the
+playback lock. A watcher with `--forward-only` skips the segmenter and the HTTP
+server.
 
 Playback uses source timestamps for video and the AAC sample rate as the audio
 track timescale. Both tracks share the first IDR timestamp as their origin.
