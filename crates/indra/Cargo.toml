@@ -24,6 +24,8 @@ tokio-util.workspace = true
 srt-tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.8"
 
 [lints]
 workspace = true

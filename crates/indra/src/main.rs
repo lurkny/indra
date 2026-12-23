@@ -52,6 +52,14 @@ use crate::source::{FrameSource, SyntheticSource};
 use crate::tree::{HeartbeatNonce, TreeEvent, TreeNode};
 use crate::web::LiveState;
 
+//https://dial9-rs.github.io/blog/allocator-contention-in-a-tokio-service/
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
+
 /// Synthetic source frame interval.
 const SOURCE_INTERVAL: Duration = Duration::from_millis(100);
 /// A 2 KiB payload gives a synthetic stream rate of 20 KiB/s.
