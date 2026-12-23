@@ -1,39 +1,43 @@
-//! H.264 Annex B elementary-stream reader: splits a `.h264` file into
-//! access units (AUs), extracts SPS/PPS, and serves it as a [`FrameSource`].
+//! Splits H.264 Annex B input into access units (AUs) for files and live streams.
 //!
 //! A new AU starts at an access-unit delimiter (NAL type 9) or at a slice
-//! NAL (type 1 or 5) whose `first_mb_in_slice` is 0. Checking IDR-ness alone
-//! is wrong for sliced encodes: the 2nd/3rd slices of an IDR frame are also
-//! type 5 but belong to the same AU. Non-VCL NALs (SPS/PPS/SEI/AUD) attach
-//! to the AU they precede. This handles AUD-delimited streams and
-//! multi-slice-per-frame encodes (e.g. x264 sliced threads).
+//! NAL (type 1 or 5) whose `first_mb_in_slice` is 0. An IDR frame can contain
+//! several type 5 slices. Keep these slices together and attach parameter sets
+//! to the AU they precede.
 
-use std::{io, ops::Range, path::Path, time::Duration};
+use std::fs;
+use std::io;
+use std::iter;
+use std::mem;
+use std::ops::Range;
+use std::path::Path;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
-use indra_core::stream::{Codec, Frame, StreamHeader};
 use tracing::info;
+
+use indra_core::stream::{Codec, Frame, MAX_FRAME_LEN, Stream, StreamHeader};
 
 use crate::source::FrameSource;
 
 // NAL unit types (H.264 §7.4.1).
 const NAL_SLICE_NON_IDR: u8 = 1;
 const NAL_SLICE_IDR: u8 = 5;
-const NAL_SPS: u8 = 7;
-const NAL_PPS: u8 = 8;
+pub(crate) const NAL_SPS: u8 = 7;
+pub(crate) const NAL_PPS: u8 = 8;
 const NAL_AUD: u8 = 9;
 
 /// An H.264 Annex B file parsed into access units.
-pub struct ParsedStream {
+struct ParsedStream {
     /// Byte ranges of the access units (start codes included), in order.
-    pub aus: Vec<Range<usize>>,
+    aus: Vec<Range<usize>>,
     /// First SPS NAL (from the NAL header byte, no start code).
-    pub sps: Vec<u8>,
+    sps: Vec<u8>,
     /// First PPS NAL (from the NAL header byte, no start code).
-    pub pps: Vec<u8>,
+    pps: Vec<u8>,
 }
 
-pub fn parse_annexb(data: &[u8]) -> ParsedStream {
+fn parse_annexb(data: &[u8]) -> ParsedStream {
     let mut splitter = AuSplitter::new();
     let mut offset = find_start_code(data, 0).map_or(0, |(offset, _)| offset);
     let mut aus = Vec::new();
@@ -54,7 +58,7 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
     let mut pps = Vec::new();
     for (_, range) in nal_ranges(data) {
         let nal = &data[range];
-        match nal.first().map(|header| header & 31) {
+        match nal.first().map(|header| header & 0x1f) {
             Some(NAL_SPS) if sps.is_empty() => sps = nal.to_vec(),
             Some(NAL_PPS) if pps.is_empty() => pps = nal.to_vec(),
             _ => {}
@@ -71,7 +75,7 @@ pub fn parse_annexb(data: &[u8]) -> ParsedStream {
 /// code or EOF, including trailing zero bytes. Allocation-free.
 pub(crate) fn nal_ranges(data: &[u8]) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
     let mut current = find_start_code(data, 0);
-    std::iter::from_fn(move || {
+    iter::from_fn(move || {
         let (off, sc_len) = current?;
         let next = find_start_code(data, off + sc_len);
         current = next;
@@ -101,7 +105,7 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 /// Reads `first_mb_in_slice` (the first `ue(v)` of the slice header) from a
 /// slice NAL. `nal` starts at the NAL header byte. Reads from the EBSP and
 /// skips emulation-prevention bytes on the fly; no RBSP copy.
-pub fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
+fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     EbspBitReader::new(nal.get(1..)?).read_ue()
 }
 
@@ -119,8 +123,7 @@ enum AuPhase {
 /// Incremental Annex B AU splitter for live streams (e.g. stdin ingest).
 ///
 /// Feed byte chunks with [`AuSplitter::feed`]. A complete AU is emitted when
-/// the next AU's boundary start code becomes visible. Boundary rules match
-/// [`parse_annexb`]. Start codes split across chunk boundaries are handled.
+/// the next AU's boundary becomes visible, even across chunk boundaries.
 #[derive(Debug, Default)]
 pub struct AuSplitter {
     /// Unprocessed bytes (current AU in progress + scanning tail).
@@ -134,6 +137,7 @@ pub struct AuSplitter {
 }
 
 impl AuSplitter {
+    /// Creates a splitter that waits for the first Annex B start code.
     pub fn new() -> Self {
         Self::default()
     }
@@ -141,7 +145,7 @@ impl AuSplitter {
     /// Feeds one chunk of the stream. Returns the AUs it completes (usually
     /// zero or one; large chunks can complete several).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
-        if self.buf.len().saturating_add(chunk.len()) > indra_core::stream::MAX_FRAME_LEN as usize {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_FRAME_LEN as usize {
             tracing::warn!("discarding oversized incomplete Annex B input");
             *self = Self::default();
             self.overflowed = true;
@@ -156,15 +160,14 @@ impl AuSplitter {
             let Some(&header) = self.buf.get(sc_off + sc_len) else {
                 break;
             };
-            let nal_type = header & 0x1F;
+            let nal_type = header & 0x1f;
             let starts_new = match nal_type {
                 NAL_AUD => true,
                 NAL_SLICE_IDR | NAL_SLICE_NON_IDR => {
-                    match first_mb_in_slice(&self.buf[sc_off + sc_len..]) {
-                        Some(first_mb) => first_mb == 0,
-                        // Probably truncated; wait for more bytes.
-                        None => break,
-                    }
+                    let Some(first_mb) = first_mb_in_slice(&self.buf[sc_off + sc_len..]) else {
+                        break;
+                    };
+                    first_mb == 0
                 }
                 _ => false,
             };
@@ -199,7 +202,7 @@ impl AuSplitter {
     pub fn finish(&mut self) -> Vec<Bytes> {
         let mut buf = self.buf.split();
         self.scan_from = 0;
-        let AuPhase::Slices { tail_start } = std::mem::take(&mut self.phase) else {
+        let AuPhase::Slices { tail_start } = mem::take(&mut self.phase) else {
             return Vec::new();
         };
         buf.truncate(tail_start.unwrap_or(buf.len()));
@@ -270,21 +273,37 @@ impl<'a> EbspBitReader<'a> {
         let suffix = self.read_bits(leading_zeros)?;
         Some((1u32 << leading_zeros) - 1 + suffix)
     }
-}
 
-impl EbspBitReader<'_> {
     fn read_se(&mut self) -> Option<i32> {
         let k = i64::from(self.read_ue()?);
         i32::try_from(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 }).ok()
     }
-}
 
-type BitReader<'a> = EbspBitReader<'a>;
+    /// Consumes the scaling lists in a sequence parameter set.
+    fn skip_scaling_lists(&mut self, chroma_format_idc: u32) -> Option<()> {
+        let count = if chroma_format_idc == 3 { 12 } else { 8 };
+        for index in 0..count {
+            if self.read_bit()? == 0 {
+                continue;
+            }
+            let size = if index < 6 { 16 } else { 64 };
+            let mut scale = 8i64;
+            for _ in 0..size {
+                scale = (scale + i64::from(self.read_se()?)).rem_euclid(256);
+                // A zero scale ends the encoded deltas for this list.
+                if scale == 0 {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+}
 
 /// Returns `profile_idc` from an SPS NAL. `sps` starts at the NAL header
 /// byte.
-pub fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
-    if sps.first()? & 0x1F != NAL_SPS {
+fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
+    if sps.first()? & 0x1f != NAL_SPS {
         return None;
     }
     sps.get(1).copied()
@@ -308,10 +327,10 @@ pub fn warn_if_browser_incompatible(sps: &[u8]) {
 /// Parses picture dimensions from an SPS NAL. `sps` starts at the NAL header
 /// byte. Returns `(width, height)` in pixels.
 pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
-    if sps.first()? & 0x1F != NAL_SPS {
+    if sps.first()? & 0x1f != NAL_SPS {
         return None;
     }
-    let mut r = BitReader::new(&sps[1..]);
+    let mut r = EbspBitReader::new(&sps[1..]);
 
     let profile_idc = r.read_bits(8)? as u8;
     r.read_bits(8)?; // constraint flags
@@ -334,23 +353,7 @@ pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         r.read_ue()?; // bit_depth_chroma_minus8
         r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
         if r.read_bit()? == 1 {
-            // seq_scaling_matrix_present_flag: skip the scaling lists.
-            let count = if chroma_format_idc == 3 { 12 } else { 8 };
-            for i in 0..count {
-                if r.read_bit()? == 1 {
-                    let size = if i < 6 { 16 } else { 64 };
-                    let mut last_scale = 8i64;
-                    let mut next_scale = 8i64;
-                    for _ in 0..size {
-                        if next_scale != 0 {
-                            next_scale = (last_scale + i64::from(r.read_se()?)).rem_euclid(256);
-                        }
-                        if next_scale != 0 {
-                            last_scale = next_scale;
-                        }
-                    }
-                }
-            }
+            r.skip_scaling_lists(chroma_format_idc)?;
         }
     }
 
@@ -432,7 +435,7 @@ impl AnnexBSource {
                 "fps must be between 1 and 240",
             ));
         }
-        let data = Bytes::from(std::fs::read(path)?);
+        let data = Bytes::from(fs::read(path)?);
         let parsed = parse_annexb(&data);
         if parsed.aus.is_empty() {
             return Err(io::Error::new(
@@ -468,6 +471,7 @@ impl AnnexBSource {
         }
     }
 
+    /// Returns the number of access units in one pass through the file.
     pub fn au_count(&self) -> usize {
         self.aus.len()
     }
@@ -482,7 +486,7 @@ impl FrameSource for AnnexBSource {
         Frame {
             seq,
             timestamp_ms: seq * 1000 / u64::from(self.fps),
-            stream: indra_core::stream::Stream::Video,
+            stream: Stream::Video,
             // Slice of the file buffer: zero-copy per frame.
             payload: self.data.slice(range),
         }
@@ -546,11 +550,19 @@ mod tests {
 
     #[test]
     fn bit_reader_skips_emulation_prevention_bytes() {
-        let mut reader = BitReader::new(&[0, 0, 3, 0, 1]);
+        let mut reader = EbspBitReader::new(&[0, 0, 3, 0, 1]);
         for expected in [0, 0, 0, 1] {
             assert_eq!(reader.read_bits(8), Some(expected));
         }
         assert_eq!(reader.read_bit(), None);
+    }
+
+    #[test]
+    fn zero_scale_ends_the_current_scaling_list() {
+        // First list present, delta -8, seven absent lists, then the next SPS field.
+        let mut reader = EbspBitReader::new(&[0b1000_0100, 0b0100_0000, 0b0100_0000]);
+        assert_eq!(reader.skip_scaling_lists(1), Some(()));
+        assert_eq!(reader.read_bit(), Some(1));
     }
 
     #[test]
@@ -569,8 +581,8 @@ mod tests {
     #[test]
     fn splitter_emits_au_only_after_next_boundary() {
         let mut splitter = AuSplitter::new();
-        let sps = nal(NAL_SPS, &[0xAA]);
-        let pps = nal(NAL_PPS, &[0xBB]);
+        let sps = nal(NAL_SPS, &[0xaa]);
+        let pps = nal(NAL_PPS, &[0xbb]);
         let frame1 = slice(0, false);
         let frame2 = slice(0, false);
 
@@ -581,7 +593,7 @@ mod tests {
         // The next frame's first slice is the boundary: frame 1 completes.
         let emitted = splitter.feed(&frame2);
         assert_eq!(emitted.len(), 1);
-        let mut expected = sps.clone();
+        let mut expected = sps;
         expected.extend(&pps);
         expected.extend(&frame1);
         assert_eq!(&emitted[0][..], &expected[..]);
@@ -624,8 +636,8 @@ mod tests {
     #[test]
     fn splitter_flushes_final_au_on_eof() {
         let mut stream = Vec::new();
-        stream.extend(nal(NAL_SPS, &[0xAA]));
-        stream.extend(nal(NAL_PPS, &[0xBB]));
+        stream.extend(nal(NAL_SPS, &[0xaa]));
+        stream.extend(nal(NAL_PPS, &[0xbb]));
         stream.extend(slice(0, false));
 
         let mut splitter = AuSplitter::new();
@@ -633,12 +645,11 @@ mod tests {
         let emitted = splitter.finish();
         assert_eq!(emitted.len(), 1);
         assert_eq!(&emitted[0][..], &stream[..]);
-        // Trailing SPS/PPS are captured at finish time too.
     }
 
     #[test]
     fn splitter_skips_garbage_prefix() {
-        let mut stream = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let mut stream = vec![0xde, 0xad, 0xbe, 0xef];
         stream.extend(slice(0, false));
         stream.extend(slice(0, false));
 
@@ -677,8 +688,8 @@ mod tests {
     #[test]
     fn au_splitting_with_aud() {
         let mut stream = Vec::new();
-        stream.extend(nal(NAL_SPS, &[0xAA]));
-        stream.extend(nal(NAL_PPS, &[0xBB]));
+        stream.extend(nal(NAL_SPS, &[0xaa]));
+        stream.extend(nal(NAL_PPS, &[0xbb]));
         stream.extend(nal(NAL_AUD, &[0x10]));
         stream.extend(slice(0, false));
         stream.extend(slice(100, false));
@@ -699,8 +710,8 @@ mod tests {
     #[test]
     fn au_splitting_without_aud_multi_slice_frames() {
         let mut stream = Vec::new();
-        stream.extend(nal(NAL_SPS, &[0xAA]));
-        stream.extend(nal(NAL_PPS, &[0xBB]));
+        stream.extend(nal(NAL_SPS, &[0xaa]));
+        stream.extend(nal(NAL_PPS, &[0xbb]));
         stream.extend(slice(0, false)); // frame 1, slice 1
         stream.extend(slice(100, false)); // frame 1, slice 2
         stream.extend(slice(200, false)); // frame 1, slice 3
@@ -722,8 +733,8 @@ mod tests {
         // x264 sliced-threads style: an IDR frame has three type-5 slices
         // (first_mb 0, 100, 200). They must not be split apart.
         let mut stream = Vec::new();
-        stream.extend(nal(NAL_SPS, &[0xAA]));
-        stream.extend(nal(NAL_PPS, &[0xBB]));
+        stream.extend(nal(NAL_SPS, &[0xaa]));
+        stream.extend(nal(NAL_PPS, &[0xbb]));
         stream.extend(slice(0, true));
         stream.extend(slice(100, true));
         stream.extend(slice(200, true));
@@ -738,9 +749,9 @@ mod tests {
     #[test]
     fn sps_pps_between_frames_attach_to_next_au() {
         let mut stream = Vec::new();
-        let sps = nal(NAL_SPS, &[0xAA]);
+        let sps = nal(NAL_SPS, &[0xaa]);
         stream.extend(slice(0, false));
-        stream.extend(sps.clone());
+        stream.extend_from_slice(&sps);
         stream.extend(slice(0, false));
 
         let parsed = parse_annexb(&stream);
@@ -755,15 +766,17 @@ mod tests {
 
     #[test]
     fn source_paces_and_loops() {
-        let dir = std::env::temp_dir().join("indra-annexb-test.h264");
+        let path =
+            std::env::temp_dir().join(format!("indra-annexb-test-{}.h264", std::process::id()));
         let mut stream = Vec::new();
         stream.extend(nal(NAL_SPS, &X264_SPS[1..]));
         stream.extend(nal(NAL_PPS, &[0x68, 0xeb]));
         stream.extend(slice(0, true));
         stream.extend(slice(0, false));
-        std::fs::write(&dir, &stream).unwrap();
+        fs::write(&path, &stream).unwrap();
 
-        let mut source = AnnexBSource::open(&dir, 30).unwrap();
+        let mut source = AnnexBSource::open(&path, 30).unwrap();
+        fs::remove_file(&path).unwrap();
         assert_eq!(source.au_count(), 2);
         assert_eq!(source.interval(), Duration::from_secs_f64(1.0 / 30.0));
         assert_eq!(source.stream_header().fps, 30);
@@ -774,30 +787,26 @@ mod tests {
         assert_eq!((f0.seq, f1.seq, f2.seq), (0, 1, 2));
         assert_eq!(f0.payload, f2.payload);
         assert_eq!(f0.payload.len(), parse_annexb(&stream).aus[0].len());
-
-        std::fs::remove_file(&dir).ok();
     }
+
     #[test]
-    fn review_truncated_golomb_is_rejected() {
-        assert_eq!(BitReader::new(&[0x01]).read_ue(), None);
+    fn truncated_golomb_is_rejected() {
         assert_eq!(EbspBitReader::new(&[0x01]).read_ue(), None);
     }
+
     #[test]
-    fn review_live_and_file_splitters_agree() {
+    fn live_and_file_splitters_agree() {
         let mut stream = slice(0, false);
-        stream.extend(nal(NAL_SPS, &[0xAA]));
+        stream.extend(nal(NAL_SPS, &[0xaa]));
         stream.extend(slice(0, true));
         let expected = parse_annexb(&stream)
             .aus
             .into_iter()
-            .map(|r| stream[r].to_vec())
+            .map(|r| &stream[r])
             .collect::<Vec<_>>();
         let mut splitter = AuSplitter::new();
         let mut actual = splitter.feed(&stream);
         actual.extend(splitter.finish());
-        assert_eq!(
-            actual.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(actual, expected);
     }
 }

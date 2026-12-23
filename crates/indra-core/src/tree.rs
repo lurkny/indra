@@ -1,36 +1,38 @@
-//! Tree construction: candidate tracking and parent selection.
+//! Candidate tracking and parent selection for watchers.
 //!
 //! Watchers learn about possible parents from `Announce` messages on the
 //! control gossip topic and keep them in a [`CandidateTable`]. Parent
 //! selection ([`CandidateTable::select_parent`]) is a pure function over the
 //! table, so unit tests need no networking.
 
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant},
-};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use iroh_base::EndpointId;
 
-/// Depth announced by nodes that have no parent. Parent selection never
-/// picks these nodes: every selection limit is below this value.
+/// Depth of a disconnected watcher. The strict depth limit excludes it from selection.
 pub const ORPHAN_DEPTH: u32 = u32::MAX;
+
+// One upstream hop and one relay each cost three 10 ms latency buckets.
+const HOP_COST: u64 = 3;
 
 /// A possible parent learned from an `Announce` message.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// Endpoint that sent the announcement.
     pub id: EndpointId,
-    /// Free child slots: announced capacity minus current children.
+    /// Free child slots reported in the latest announcement.
     pub available: u32,
     /// Hop distance from the stream root.
     pub depth: u32,
+    /// Last reported parent, if any.
     pub parent: Option<EndpointId>,
+    /// Time when the local watcher received the latest announcement.
     pub last_seen: Instant,
 }
 
-/// Local estimates for active paths. These are never sent over gossip.
-/// The costs are ranking weights, not estimates of end-to-end latency.
+/// Local weights for ranking active paths. The watcher keeps these out of gossip.
 #[derive(Debug, Default)]
 pub struct PathMeasurements {
     costs: HashMap<EndpointId, u64>,
@@ -54,10 +56,11 @@ impl PathMeasurements {
         } else {
             0
         };
-        self.costs
-            .insert(peer, latency + 3 * u64::from(relayed) + 2 * loss);
+        let relay_cost = if relayed { HOP_COST } else { 0 };
+        self.costs.insert(peer, latency + relay_cost + 2 * loss);
     }
 
+    /// Returns whether this watcher has a measurement for the peer.
     #[must_use]
     pub fn contains(&self, id: &EndpointId) -> bool {
         self.costs.contains_key(id)
@@ -67,7 +70,7 @@ impl PathMeasurements {
     /// gets a neutral estimate of five buckets. When all paths are unknown
     /// this preserves the original depth, free slots and endpoint ID order.
     fn score(&self, peer: &EndpointId, parent_depth: u32) -> u64 {
-        3 * u64::from(parent_depth) + self.costs.get(peer).copied().unwrap_or(5)
+        HOP_COST * u64::from(parent_depth) + self.costs.get(peer).copied().unwrap_or(5)
     }
 
     /// An active watcher may move only closer to the root. If both paths
@@ -81,12 +84,13 @@ impl PathMeasurements {
         candidate: &Candidate,
     ) -> bool {
         let parent_depth = watcher_depth.saturating_sub(1);
-        candidate.id != current_parent
-            && candidate.depth < parent_depth
-            && (!self.contains(&current_parent)
-                || !self.contains(&candidate.id)
-                || self.score(&candidate.id, candidate.depth) + 2
-                    <= self.score(&current_parent, parent_depth))
+        if candidate.id == current_parent || candidate.depth >= parent_depth {
+            return false;
+        }
+        if !self.contains(&current_parent) || !self.contains(&candidate.id) {
+            return true;
+        }
+        self.score(&candidate.id, candidate.depth) + 2 <= self.score(&current_parent, parent_depth)
     }
 }
 
@@ -123,30 +127,28 @@ impl CandidateTable {
         self.entries.remove(id).is_some()
     }
 
-    /// Removes candidates not seen for `max_age`. Returns the expired ids.
+    /// Removes candidates whose last announcement is at least `max_age` old.
+    /// Returns their endpoint IDs in unspecified order.
     pub fn expire(&mut self, max_age: Duration, now: Instant) -> Vec<EndpointId> {
-        let expired: Vec<EndpointId> = self
-            .entries
-            .values()
-            .filter(|c| now.duration_since(c.last_seen) >= max_age)
-            .map(|c| c.id)
-            .collect();
-        for id in &expired {
-            self.entries.remove(id);
-        }
-        expired
+        self.entries
+            .extract_if(|_, candidate| now.duration_since(candidate.last_seen) >= max_age)
+            .map(|(id, _)| id)
+            .collect()
     }
 
+    /// Returns the latest announcement data for an endpoint, if present.
     #[must_use]
     pub fn get(&self, id: &EndpointId) -> Option<&Candidate> {
         self.entries.get(id)
     }
 
+    /// Counts all candidates, including those with no free slots.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Returns whether the table has no candidates.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -154,13 +156,10 @@ impl CandidateTable {
 
     /// Picks the best parent for `self_id`.
     ///
-    /// A candidate is eligible if all of these hold:
-    /// - it is not ourselves and not in `exclude` (our children and
-    ///   current/dead parent),
-    /// - it has free capacity,
-    /// - its depth is below `max_depth` (pass [`ORPHAN_DEPTH`] for no limit;
-    ///   orphan candidates with depth [`ORPHAN_DEPTH`] are never eligible),
-    /// - its announced ancestor chain does not contain us (no tree cycle).
+    /// Candidates must have free capacity and a depth below `max_depth`.
+    /// Use [`ORPHAN_DEPTH`] to accept any connected depth. The selection
+    /// excludes `self_id`, the endpoints in `exclude`, and routes that
+    /// [create a cycle](Self::creates_cycle).
     ///
     /// `preferred` (e.g. our grandparent when healing) wins if eligible.
     /// Otherwise the lowest-depth candidate wins. Ties break on higher
@@ -222,12 +221,10 @@ impl CandidateTable {
             .map(|c| c.id)
     }
 
-    /// Returns true if making `candidate` our parent creates a cycle, i.e.
-    /// its announced ancestor chain passes through us. Also rejects broken
-    /// chains: a chain longer than the table must revisit a node
-    /// (pigeonhole), so it loops. The hop bound avoids allocating a
-    /// visited-set for each candidate.
+    /// Returns whether the candidate's ancestors include `self_id` or form a loop.
+    #[must_use]
     pub fn creates_cycle(&self, candidate: &Candidate, self_id: &EndpointId) -> bool {
+        // A longer chain must revisit a node. This bound avoids a visited set per candidate.
         let mut current = candidate.parent;
         for _ in 0..=self.entries.len() {
             let Some(id) = current else {
@@ -244,13 +241,15 @@ impl CandidateTable {
 
 #[cfg(test)]
 mod tests {
+    use iroh_base::SecretKey;
+
     use super::*;
 
     fn id(byte: u8) -> EndpointId {
-        iroh_base::SecretKey::from_bytes(&[byte; 32]).public()
+        SecretKey::from_bytes(&[byte; 32]).public()
     }
 
-    const SELF: u8 = 0xFF;
+    const SELF: u8 = 0xff;
 
     fn table_with(now: Instant, entries: &[(u8, u32, u32, Option<u8>)]) -> CandidateTable {
         let mut table = CandidateTable::default();
@@ -416,7 +415,7 @@ mod tests {
         assert!(table.expire(ttl, now + Duration::from_secs(10)).is_empty());
         table.upsert(id(1), 4, 0, None, now + Duration::from_secs(10));
 
-        let expired = table.expire(ttl, now + Duration::from_secs(24));
+        let expired = table.expire(ttl, now + ttl);
         assert_eq!(expired, vec![id(2)]);
         assert_eq!(table.len(), 1);
         assert!(table.get(&id(1)).is_some());

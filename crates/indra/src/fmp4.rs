@@ -1,22 +1,19 @@
-//! Minimal fMP4 (ISOBMFF) writer for H.264+AAC live playback, written by
-//! hand to stay dependency-free.
+//! Fragmented MP4 writer for live H.264 video and optional AAC audio.
 //!
-//! - [`init_segment`]: `ftyp` + `moov` (`mvex` for fragmented playback, an
-//!   `avc1`/`avcC` video trak, and an `mp4a`/`esds` audio trak if audio
-//!   config exists).
-//! - [`media_fragment`]: `styp` + `moof` (`mfhd` + one `traf` per track) +
-//!   `mdat`. mdat layout: audio samples first, then video samples. Each
-//!   traf's `data_offset` points at its track's first sample.
+//! [`init_segment`] describes the tracks and their codec settings. Each
+//! [`media_fragment`] contains a `traf` per track. In `mdat`, audio samples
+//! precede video samples. Each `data_offset` points to the first sample
+//! of the corresponding track.
 //!
-//! Assumes no B-frames (DTS == PTS, e.g. `x264 -bf 0`), so no
-//! composition-time offsets.
+//! The writer assumes equal decode and presentation timestamps. Disable
+//! B-frames in the encoder (for example, `x264 -bf 0`).
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::annexb::nal_ranges;
+use crate::annexb;
 
 /// Video timescale. Audio uses its sample rate, with 1024 ticks per AAC frame.
-pub const TIMESCALE: u32 = 90000;
+pub const TIMESCALE: u32 = 90_000;
 
 pub const VIDEO_TRACK_ID: u32 = 1;
 pub const AUDIO_TRACK_ID: u32 = 2;
@@ -24,17 +21,19 @@ pub const AUDIO_TRACK_ID: u32 = 2;
 const NAL_AUD: u8 = 9;
 const NAL_SLICE_IDR: u8 = 5;
 
+/// AAC settings for the audio sample entry in the initialization segment.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioTrackInfo<'a> {
-    /// AAC `AudioSpecificConfig`; goes into the esds `DecoderSpecificInfo`.
+    /// The `AudioSpecificConfig` bytes for the `esds` box.
     pub asc: &'a [u8],
     pub sample_rate: u32,
     pub channels: u8,
 }
 
+/// Samples from one track in decode order, with durations in track ticks.
 #[derive(Debug)]
 pub struct TrackSamples<'a> {
-    /// 1 = video, 2 = audio.
+    /// Either [`VIDEO_TRACK_ID`] or [`AUDIO_TRACK_ID`].
     pub track_id: u32,
     /// DTS of the first sample in its track timescale.
     pub base_dts: u64,
@@ -50,7 +49,8 @@ pub struct AvccBuffer {
 }
 
 impl AvccBuffer {
-    /// Replace Annex B start codes with lengths, drop AUDs and detect IDRs.
+    /// Replaces Annex B start codes with lengths and drops access unit delimiters.
+    /// Returns the AVCC sample and whether it contains an IDR slice.
     pub fn convert(&mut self, au: &[u8]) -> (Bytes, bool) {
         // Each three-byte start code can grow by one byte and must have at
         // least one payload byte. Reserve the worst case before writing.
@@ -59,12 +59,12 @@ impl AvccBuffer {
             self.bytes = BytesMut::with_capacity(required.max(128 * 1024));
         }
         let mut is_idr = false;
-        for (_, range) in nal_ranges(au) {
+        for (_, range) in annexb::nal_ranges(au) {
             let nal = &au[range];
             let Some(&header) = nal.first() else {
                 continue;
             };
-            match header & 0x1F {
+            match header & 0x1f {
                 NAL_AUD => continue,
                 NAL_SLICE_IDR => is_idr = true,
                 _ => {}
@@ -76,6 +76,12 @@ impl AvccBuffer {
     }
 }
 
+/// Writes the `ftyp` and `moov` boxes for one playback session.
+///
+/// # Errors
+///
+/// Returns an error for invalid AVC parameter set lengths, video dimensions,
+/// or audio sample rates that cannot fit in the MP4 sample entry.
 pub fn init_segment(
     sps: &[u8],
     pps: &[u8],
@@ -84,16 +90,18 @@ pub fn init_segment(
     audio: Option<AudioTrackInfo>,
 ) -> anyhow::Result<Bytes> {
     anyhow::ensure!(
-        (4..=65535).contains(&sps.len()) && !pps.is_empty() && pps.len() <= 65535,
+        (4..=usize::from(u16::MAX)).contains(&sps.len())
+            && (1..=usize::from(u16::MAX)).contains(&pps.len()),
         "invalid AVC parameter sets"
     );
+    let valid_field = 1..=u32::from(u16::MAX);
     anyhow::ensure!(
-        width > 0 && height > 0 && width <= u16::MAX.into() && height <= u16::MAX.into(),
+        valid_field.contains(&width) && valid_field.contains(&height),
         "invalid video dimensions"
     );
     if let Some(audio) = audio {
         anyhow::ensure!(
-            (1..=65535).contains(&audio.sample_rate),
+            valid_field.contains(&audio.sample_rate),
             "unsupported audio sample rate"
         );
     }
@@ -103,8 +111,13 @@ pub fn init_segment(
     Ok(Bytes::from(out))
 }
 
-/// Write all boxes directly into the final allocation. Offsets relative to
-/// moof become known when the corresponding samples are appended to mdat.
+/// Writes one fragment directly into the final buffer. The sample offsets
+/// are relative to `moof` and are filled in as each track is written to `mdat`.
+///
+/// # Panics
+///
+/// Panics if a box length or a sample offset exceeds the 32-bit format limit.
+#[must_use]
 pub fn media_fragment(
     sequence_number: u32,
     video: TrackSamples,
@@ -159,7 +172,7 @@ pub fn media_fragment(
 }
 
 fn patch_u32(out: &mut [u8], pos: usize, value: usize) {
-    let value = u32::try_from(value).expect("bounded media fragment");
+    let value = u32::try_from(value).expect("fragment sizes and offsets must fit in 32 bits");
     out[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
 }
 
@@ -295,14 +308,19 @@ fn dinf() -> Vec<u8> {
     bx(b"dinf", &bx(b"dref", &full(0, 0, &dref)))
 }
 
-fn empty_stbl_tail(out: &mut Vec<u8>) {
-    out.extend(bx(b"stts", &full(0, 0, &0u32.to_be_bytes())));
-    out.extend(bx(b"stsc", &full(0, 0, &0u32.to_be_bytes())));
-    let mut stsz = Vec::new();
-    stsz.extend_from_slice(&0u32.to_be_bytes()); // sample_size
-    stsz.extend_from_slice(&0u32.to_be_bytes()); // sample_count
-    out.extend(bx(b"stsz", &full(0, 0, &stsz)));
-    out.extend(bx(b"stco", &full(0, 0, &0u32.to_be_bytes())));
+/// Each track has one sample description. The other tables are empty
+/// because the fragments carry sample timing and sizes.
+fn sample_table(codec: &[u8; 4], entry: &[u8]) -> Vec<u8> {
+    let mut stsd = Vec::new();
+    stsd.put_u32(1); // entry_count
+    stsd.extend(bx(codec, entry));
+
+    let mut stbl = bx(b"stsd", &full(0, 0, &stsd));
+    stbl.extend(bx(b"stts", &full(0, 0, &[0; 4])));
+    stbl.extend(bx(b"stsc", &full(0, 0, &[0; 4])));
+    stbl.extend(bx(b"stsz", &full(0, 0, &[0; 8]))); // sample_size and sample_count
+    stbl.extend(bx(b"stco", &full(0, 0, &[0; 4])));
+    bx(b"stbl", &stbl)
 }
 
 fn video_mdia(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -310,19 +328,9 @@ fn video_mdia(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
     out.extend(bx(b"mdhd", &mdhd(TIMESCALE)));
     out.extend(bx(b"hdlr", &hdlr(b"vide", b"VideoHandler\0")));
 
-    let mut minf = Vec::new();
-    let mut vmhd = Vec::new();
-    vmhd.extend_from_slice(&[0; 8]); // graphicsmode + opcolor
-    minf.extend(bx(b"vmhd", &full(0, 1, &vmhd)));
+    let mut minf = bx(b"vmhd", &full(0, 1, &[0; 8])); // graphicsmode + opcolor
     minf.extend(dinf());
-
-    let mut stbl = Vec::new();
-    let mut stsd = Vec::new();
-    stsd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
-    stsd.extend(bx(b"avc1", &avc1(sps, pps, width, height)));
-    stbl.extend(bx(b"stsd", &full(0, 0, &stsd)));
-    empty_stbl_tail(&mut stbl);
-    minf.extend(bx(b"stbl", &stbl));
+    minf.extend(sample_table(b"avc1", &avc1(sps, pps, width, height)));
 
     out.extend(bx(b"minf", &minf));
     out
@@ -333,19 +341,9 @@ fn audio_mdia(info: AudioTrackInfo) -> Vec<u8> {
     out.extend(bx(b"mdhd", &mdhd(info.sample_rate)));
     out.extend(bx(b"hdlr", &hdlr(b"soun", b"SoundHandler\0")));
 
-    let mut minf = Vec::new();
-    let mut smhd = Vec::new();
-    smhd.extend_from_slice(&[0; 4]); // balance + reserved
-    minf.extend(bx(b"smhd", &full(0, 0, &smhd)));
+    let mut minf = bx(b"smhd", &full(0, 0, &[0; 4])); // balance + reserved
     minf.extend(dinf());
-
-    let mut stbl = Vec::new();
-    let mut stsd = Vec::new();
-    stsd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
-    stsd.extend(bx(b"mp4a", &mp4a(info)));
-    stbl.extend(bx(b"stsd", &full(0, 0, &stsd)));
-    empty_stbl_tail(&mut stbl);
-    minf.extend(bx(b"stbl", &stbl));
+    minf.extend(sample_table(b"mp4a", &mp4a(info)));
 
     out.extend(bx(b"minf", &minf));
     out
@@ -375,8 +373,8 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(1); // configurationVersion
     out.extend_from_slice(&sps[1..4]); // profile, compatibility, level
-    out.push(0xFC | 3); // lengthSizeMinusOne = 3 (4-byte lengths)
-    out.push(0xE0 | 1); // numOfSequenceParameterSets = 1
+    out.push(0xfc | 3); // lengthSizeMinusOne = 3 (4-byte lengths)
+    out.push(0xe0 | 1); // numOfSequenceParameterSets = 1
     out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     out.extend_from_slice(sps);
     out.push(1); // numOfPictureParameterSets
@@ -537,15 +535,15 @@ mod tests {
         let mut au = Vec::new();
         au.extend([0, 0, 1]); // Empty NAL (dropped).
         au.extend([0, 0, 0, 1, 0x09, 0x10]); // AUD (dropped)
-        au.extend([0, 0, 0, 1, 0x65, 0xAA, 0xBB]); // IDR slice
-        au.extend([0, 0, 1, 0x41, 0xCC]); // non-IDR slice, 3-byte start code
+        au.extend([0, 0, 0, 1, 0x65, 0xaa, 0xbb]); // IDR slice
+        au.extend([0, 0, 1, 0x41, 0xcc]); // non-IDR slice, 3-byte start code
         let (out, is_idr) = AvccBuffer::default().convert(&au);
         // 4+3 for the IDR, 4+2 for the slice; AUD dropped.
         assert_eq!(out.len(), 4 + 3 + 4 + 2);
         assert!(is_idr);
         assert_eq!(
             out,
-            vec![0, 0, 0, 3, 0x65, 0xAA, 0xBB, 0, 0, 0, 2, 0x41, 0xCC]
+            vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb, 0, 0, 0, 2, 0x41, 0xcc]
         );
     }
 
@@ -592,7 +590,7 @@ mod tests {
         assert_eq!(avcc[0], 1); // configurationVersion
         assert_eq!(&avcc[1..4], &SPS[1..4]); // profile/compat/level from SPS
         assert_eq!(avcc[4] & 3, 3); // 4-byte NAL lengths
-        assert_eq!(avcc[5] & 0x1F, 1); // one SPS
+        assert_eq!(avcc[5] & 0x1f, 1); // one SPS
         let sps_len = u16::from_be_bytes(avcc[6..8].try_into().unwrap()) as usize;
         assert_eq!(&avcc[8..8 + sps_len], SPS);
         let pps_off = 8 + sps_len;
@@ -621,7 +619,7 @@ mod tests {
             240,
             Some(AudioTrackInfo {
                 asc: ASC,
-                sample_rate: 48000,
+                sample_rate: 48_000,
                 channels: 2,
             }),
         )
@@ -642,7 +640,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes(mp4a[18..20].try_into().unwrap()), 16);
         assert_eq!(
             u32::from_be_bytes(mp4a[24..28].try_into().unwrap()),
-            48000 << 16
+            48_000 << 16
         );
         // esds with the AudioSpecificConfig inside.
         let esds = find_box(&mp4a[28..], b"esds").unwrap();
@@ -657,8 +655,8 @@ mod tests {
     #[test]
     fn media_fragment_two_trafs() {
         let video_samples = vec![
-            (3000u32, Bytes::from(vec![0, 0, 0, 3, 0x65, 0xAA, 0xBB])),
-            (3000u32, Bytes::from(vec![0, 0, 0, 2, 0x41, 0xCC])),
+            (3000u32, Bytes::from(vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb])),
+            (3000u32, Bytes::from(vec![0, 0, 0, 2, 0x41, 0xcc])),
         ];
         let audio_samples = vec![
             (1920u32, Bytes::from(vec![0x21, 0x10])),
@@ -730,7 +728,7 @@ mod tests {
 
     #[test]
     fn media_fragment_video_only() {
-        let samples = vec![(3000u32, Bytes::from(vec![0, 0, 0, 3, 0x65, 0xAA, 0xBB]))];
+        let samples = vec![(3000u32, Bytes::from(vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb]))];
         let seg = media_fragment(
             1,
             TrackSamples {
@@ -757,7 +755,7 @@ mod tests {
 
     #[test]
     fn mid_gop_fragment_has_no_sync_sample_override() {
-        let samples = [(3000, Bytes::from_static(&[0, 0, 0, 2, 0x41, 0xCC]))];
+        let samples = [(3000, Bytes::from_static(&[0, 0, 0, 2, 0x41, 0xcc]))];
         let fragment = media_fragment(
             2,
             TrackSamples {

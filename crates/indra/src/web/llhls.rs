@@ -1,24 +1,25 @@
 //! The low-latency playlist and the browser share the same fMP4 fragments.
 //! A waiter subscribes before inspecting the window so it cannot miss a cut.
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
 
-use axum::{
-    Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
-    response::IntoResponse,
-    routing::get,
-};
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing;
 use bytes::Bytes;
 use serde::Deserialize;
+use tokio::time;
 
 use super::{LiveInner, LiveState, PART_MS, Part};
 
 pub(super) fn routes() -> Router<Arc<LiveState>> {
     Router::new()
-        .route("/live.m3u8", get(playlist))
-        .route("/part/{msn}/{name}", get(part))
+        .route("/live.m3u8", routing::get(playlist))
+        .route("/part/{msn}/{name}", routing::get(part))
 }
 
 #[derive(Default, Deserialize)]
@@ -64,25 +65,15 @@ impl Reload {
     }
 }
 
-fn target(inner: &LiveInner) -> u64 {
-    inner
-        .segments
-        .iter()
-        .map(|s| s.duration.ceil() as u64)
-        .max()
-        .unwrap_or(1)
-        .max(1)
-}
-
 async fn wait_for<T>(
     state: &LiveState,
     read: impl Fn(&LiveInner) -> Result<Option<T>, StatusCode>,
 ) -> Result<T, StatusCode> {
     let mut updates = state.updated.subscribe();
-    let timeout = Duration::from_secs(3 * target(&state.inner.lock().unwrap()));
-    tokio::time::timeout(timeout, async {
+    let timeout = Duration::from_secs(3 * state.lock().target_duration_secs());
+    time::timeout(timeout, async {
         loop {
-            if let Some(value) = read(&state.inner.lock().unwrap())? {
+            if let Some(value) = read(&state.lock())? {
                 return Ok(value);
             }
             updates
@@ -121,7 +112,7 @@ fn render(inner: &LiveInner) -> Option<String> {
         return None;
     }
     let first = inner.segments.front().map_or(inner.next_segment, |s| s.id);
-    let duration = target(inner);
+    let duration = inner.target_duration_secs();
     let frames = (fps * PART_MS).div_ceil(1000);
     let nominal = (frames * 1000).div_ceil(fps) as f32 / 1000.0;
     let part_target = inner
@@ -156,12 +147,7 @@ fn render(inner: &LiveInner) -> Option<String> {
         if index >= inner.segments.len() - recent {
             append_parts(&mut out, segment.id, &segment.parts);
         }
-        writeln!(
-            out,
-            "#EXTINF:{:.3},\n/seg/{}.m4s",
-            segment.duration, segment.id
-        )
-        .unwrap();
+        segment.append_to_playlist(&mut out);
     }
     append_parts(&mut out, inner.next_segment, &inner.parts);
     writeln!(
@@ -170,7 +156,7 @@ fn render(inner: &LiveInner) -> Option<String> {
         inner.next_segment,
         inner.parts.len()
     )
-    .unwrap();
+    .expect("writing to a String cannot fail");
     Some(out)
 }
 
@@ -186,7 +172,7 @@ fn append_parts(out: &mut String, msn: u32, parts: &[Part]) {
             "#EXT-X-PART:DURATION={:.3},URI=\"/part/{msn}/{i}.m4s\"{flag}",
             part.duration
         )
-        .unwrap();
+        .expect("writing to a String cannot fail");
     }
 }
 
@@ -197,24 +183,17 @@ fn lookup(inner: &LiveInner, msn: u32, index: usize) -> Result<Option<Bytes>, St
         }
         &inner.parts
     } else {
-        &inner
-            .segments
-            .iter()
-            .find(|s| s.id == msn)
-            .ok_or(StatusCode::NOT_FOUND)?
-            .parts
+        &inner.segment(msn).ok_or(StatusCode::NOT_FOUND)?.parts
     };
-    parts
-        .get(index)
-        .map(|p| Some(p.bytes.clone()))
-        .ok_or(StatusCode::NOT_FOUND)
+    let part = parts.get(index).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Some(part.bytes.clone()))
 }
 
 async fn part(
     State(state): State<Arc<LiveState>>,
     Path((msn, name)): Path<(u32, String)>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let index = name
+    let index: usize = name
         .strip_suffix(".m4s")
         .and_then(|s| s.parse().ok())
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -224,6 +203,7 @@ async fn part(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests as web_tests;
     use super::*;
 
     fn push(state: &LiveState, seq: u64) {
@@ -236,17 +216,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn both_playlists_round_up_the_target_but_keep_the_segment_duration() {
+        let state = LiveState::with_low_latency(true);
+        state
+            .set_session(0, Some(&web_tests::video_header(1)))
+            .unwrap();
+        state.push_video(Bytes::from_static(b"frame"), 0, true, 0, 0);
+        state.push_video(Bytes::from_static(b"frame"), 1, true, 1250, 0);
+
+        let hls = state.playlist().unwrap();
+        let low_latency = render(&state.lock()).unwrap();
+        for playlist in [hls, low_latency] {
+            assert!(playlist.contains("#EXT-X-TARGETDURATION:2\n"), "{playlist}");
+            assert!(
+                playlist.contains("#EXTINF:1.250,\n/seg/0.m4s\n"),
+                "{playlist}"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reload_and_preload_wake_on_the_same_fragment() {
         let state = LiveState::with_low_latency(true);
-        let header =
-            super::super::tests::current_header(&super::super::tests::state_with_header(30));
-        state.set_header(header.clone()).unwrap();
+        let header = web_tests::video_header(30);
+        state.set_session(0, Some(&header)).unwrap();
         for seq in 0..=3 {
             push(&state, seq);
         }
         assert!(state.playlist().is_none());
-        let first = render(&state.inner.lock().unwrap()).unwrap();
+        let first = render(&state.lock()).unwrap();
         assert!(first.contains("CAN-BLOCK-RELOAD=YES"));
         assert!(first.contains("/part/0/0.m4s\",INDEPENDENT=YES"));
         assert!(first.contains("TYPE=PART,URI=\"/part/0/1.m4s\""));
@@ -261,7 +260,7 @@ mod tests {
         tokio::pin!(wait);
         tokio::select! {
             result = &mut wait => panic!("premature response {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            _ = time::sleep(Duration::from_millis(50)) => {}
         }
         for seq in 4..=6 {
             push(&state, seq);
@@ -270,22 +269,19 @@ mod tests {
         for seq in 7..=30 {
             push(&state, seq);
         }
-        assert_eq!(
-            lookup(&state.inner.lock().unwrap(), 0, 1).unwrap(),
-            Some(bytes)
-        );
+        assert_eq!(lookup(&state.lock(), 0, 1).unwrap(), Some(bytes));
         assert!(state.playlist().unwrap().contains("/seg/0.m4s"));
         let boundary = Reload {
             msn: Some(0),
             part: Some(10),
         };
-        assert!(!boundary.ready(&state.inner.lock().unwrap()).unwrap());
+        assert!(!boundary.ready(&state.lock()).unwrap());
         for seq in 31..=33 {
             push(&state, seq);
         }
-        assert!(boundary.ready(&state.inner.lock().unwrap()).unwrap());
+        assert!(boundary.ready(&state.lock()).unwrap());
         state.set_session(1, Some(&header)).unwrap();
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock();
         assert_eq!(lookup(&inner, 0, 1), Err(StatusCode::NOT_FOUND));
         assert_eq!(lookup(&inner, 1, 0), Err(StatusCode::NOT_FOUND));
         assert!(render(&inner).is_none());
@@ -300,7 +296,7 @@ mod tests {
             (Some(0), Some(usize::MAX)),
         ] {
             assert_eq!(
-                Reload { msn, part }.ready(&state.inner.lock().unwrap()),
+                Reload { msn, part }.ready(&state.lock()),
                 Err(StatusCode::BAD_REQUEST)
             );
         }

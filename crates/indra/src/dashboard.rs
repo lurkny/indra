@@ -1,31 +1,36 @@
 //! Read-only host telemetry. Gossip describes recently reported routes, while
 //! the distributor is authoritative for direct registrations and session IDs.
 
-use std::{
-    collections::HashMap,
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::{Json, Router, extract::State, response::Html, routing::get};
-use indra_core::{
-    control::ControlMessage,
-    stream::{Stream, parse_header},
-    tree::ORPHAN_DEPTH,
-};
+use axum::extract::State;
+use axum::response::Html;
+use axum::routing;
+use axum::{Json, Router};
+use bytes::Bytes;
 use iroh::EndpointId;
 use serde::Serialize;
-use tokio::{
-    net::TcpListener,
-    sync::{broadcast, watch},
-};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
+use tokio::time::{self, MissedTickBehavior};
+use tracing::warn;
 
-use crate::{data_plane::Distributor, publisher::Phase, tree::CANDIDATE_TTL};
+use indra_core::control::ControlMessage;
+use indra_core::stream::{self, Stream};
+use indra_core::tree::ORPHAN_DEPTH;
+
+use crate::data_plane::Distributor;
+use crate::publisher::Phase;
+use crate::tree::CANDIDATE_TTL;
 
 const MAX_PEERS: usize = 2048;
 
+/// Shared view of host traffic, publisher state, and recent announcements.
 pub struct Dashboard {
     root: EndpointId,
     distributor: Arc<Distributor>,
@@ -45,7 +50,13 @@ struct Peer {
     seen: Instant,
 }
 
-#[derive(Default, Clone, Serialize)]
+impl Peer {
+    fn sort_key(&self) -> (u32, &str) {
+        (self.depth.unwrap_or(ORPHAN_DEPTH), &self.id)
+    }
+}
+
+#[derive(Default, Clone, Copy, Serialize)]
 struct Rates {
     video_fps: u64,
     audio_fps: u64,
@@ -69,6 +80,7 @@ struct Status {
 }
 
 impl Dashboard {
+    /// Records an announcement from another node. Old entries expire after the candidate TTL.
     pub fn observe(&self, message: &ControlMessage) {
         let ControlMessage::Announce {
             endpoint_id,
@@ -83,7 +95,7 @@ impl Dashboard {
         if endpoint_id == self.root {
             return;
         }
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self.peers.lock().expect("dashboard peers lock poisoned");
         if peers.len() >= MAX_PEERS && !peers.contains_key(&endpoint_id) {
             peers.retain(|_, p| p.seen.elapsed() < CANDIDATE_TTL);
             if peers.len() >= MAX_PEERS {
@@ -103,7 +115,7 @@ impl Dashboard {
     }
 
     fn snapshot(&self) -> Status {
-        let rates = self.rates.lock().unwrap().clone();
+        let rates = *self.rates.lock().expect("dashboard rates lock poisoned");
         let last_video_ms = rates.last_video.map(|t| t.elapsed().as_millis());
         let phase = match &self.publisher {
             Some(rx) => *rx.borrow(),
@@ -116,14 +128,12 @@ impl Dashboard {
         let mut peers: Vec<_> = self
             .peers
             .lock()
-            .unwrap()
+            .expect("dashboard peers lock poisoned")
             .values()
             .filter(|p| p.seen.elapsed() < CANDIDATE_TTL)
             .cloned()
             .collect();
-        peers.sort_unstable_by(|a, b| {
-            (a.depth.unwrap_or(ORPHAN_DEPTH), &a.id).cmp(&(b.depth.unwrap_or(ORPHAN_DEPTH), &b.id))
-        });
+        peers.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         let mut children: Vec<_> = self
             .distributor
             .child_ids()
@@ -145,40 +155,48 @@ impl Dashboard {
     }
 
     // Sample the existing broadcast tap. A slow dashboard cannot block media.
-    async fn sample(&self, mut rx: broadcast::Receiver<(u64, bytes::Bytes)>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    async fn sample(&self, mut rx: broadcast::Receiver<(u64, Bytes)>) {
+        let mut tick = time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         tick.tick().await;
         let mut started = Instant::now();
         let mut last_video = None;
-        let (mut video, mut audio, mut bytes) = (0u64, 0u64, 0u64);
+        let mut video_frames = 0_u64;
+        let mut audio_frames = 0_u64;
+        let mut payload_bytes = 0_u64;
         loop {
-            tokio::select! {
-                item = rx.recv() => match item {
-                    Ok((_, wire)) => {
-                        let Ok(header) = parse_header(&wire) else {continue};
-                        bytes += u64::from(header.payload_len.get());
-                        if header.stream == Stream::Video.as_u8() {
-                            video += 1;
-                            last_video = Some(Instant::now());
-                        } else {
-                            audio += 1;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
+            let item = tokio::select! {
+                item = rx.recv() => item,
                 _ = tick.tick() => {
                     let seconds = started.elapsed().as_secs_f64();
-                    *self.rates.lock().unwrap() = Rates {
-                        video_fps: (video as f64 / seconds).round() as u64,
-                        audio_fps: (audio as f64 / seconds).round() as u64,
-                        kbps: (bytes as f64 * 0.008 / seconds).round() as u64,
+                    let rates = Rates {
+                        video_fps: (video_frames as f64 / seconds).round() as u64,
+                        audio_fps: (audio_frames as f64 / seconds).round() as u64,
+                        kbps: (payload_bytes as f64 * 0.008 / seconds).round() as u64,
                         last_video,
                     };
+                    *self.rates.lock().expect("dashboard rates lock poisoned") = rates;
                     started = Instant::now();
-                    (video, audio, bytes) = (0, 0, 0);
+                    video_frames = 0;
+                    audio_frames = 0;
+                    payload_bytes = 0;
+                    continue;
                 }
+            };
+            let wire = match item {
+                Ok((_, wire)) => wire,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            let Ok(header) = stream::parse_header(&wire) else {
+                continue;
+            };
+            payload_bytes += u64::from(header.payload_len.get());
+            if header.stream == Stream::Video.as_u8() {
+                video_frames += 1;
+                last_video = Some(Instant::now());
+            } else {
+                audio_frames += 1;
             }
         }
     }
@@ -188,6 +206,7 @@ async fn status(State(dashboard): State<Arc<Dashboard>>) -> Json<Status> {
     Json(dashboard.snapshot())
 }
 
+/// Starts the loopback HTTP server and samples the distributor once per second.
 pub async fn start(
     port: u16,
     root: EndpointId,
@@ -208,16 +227,21 @@ pub async fn start(
         rates: Mutex::default(),
     });
     let router = Router::new()
-        .route("/", get(async || Html(include_str!("dashboard.html"))))
-        .route("/api/status", get(status))
-        .with_state(dashboard.clone());
+        .route(
+            "/",
+            routing::get(async || Html(include_str!("dashboard.html"))),
+        )
+        .route("/api/status", routing::get(status))
+        .with_state(Arc::clone(&dashboard));
     println!("dashboard: http://{}/", listener.local_addr()?);
-    let monitor = dashboard.clone();
+    let monitor = Arc::clone(&dashboard);
     tokio::spawn(async move {
         tokio::select! {
-            _ = monitor.sample(rx) => {},
+            () = monitor.sample(rx) => {},
             result = axum::serve(listener, router) => {
-                if let Err(err) = result { tracing::warn!("dashboard stopped: {err}"); }
+                if let Err(err) = result {
+                    warn!("dashboard stopped: {err}");
+                }
             }
         }
     });
@@ -226,12 +250,14 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use iroh::SecretKey;
+
     use super::*;
 
     #[test]
     fn topology_replaces_routes_and_expires_stale_announcements() {
-        let root = iroh::SecretKey::generate().public();
-        let id = iroh::SecretKey::generate().public();
+        let root = SecretKey::generate().public();
+        let id = SecretKey::generate().public();
         let dashboard = Dashboard {
             root,
             distributor: Arc::new(Distributor::new(root, 2)),

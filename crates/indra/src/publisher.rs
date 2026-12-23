@@ -1,27 +1,28 @@
 //! Network publishers send MPEG-TS. Each connection owns its demuxer and clocks.
 
-use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::io;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use n0_future::StreamExt;
-use srt_tokio::{
-    ConnectionRequest, SrtIncoming, SrtListener,
-    access::{RejectReason, ServerRejectReason},
-};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    net::{TcpListener, TcpStream, UdpSocket},
-    sync::watch,
-    time::{Instant, timeout_at},
-};
+use srt_tokio::access::{RejectReason, ServerRejectReason};
+use srt_tokio::{ConnectionRequest, SrtIncoming, SrtListener};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tokio::time::{self, Instant};
 use tokio_util::io::StreamReader;
 use tracing::{info, warn};
 
-use crate::{
-    data_plane::Distributor,
-    ingest::{Format, Ingest},
-};
+use crate::data_plane::Distributor;
+use crate::ingest::{Format, Ingest};
 
+const VIDEO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Local address and transport for the encoder connection.
 #[derive(Debug, Clone, Copy)]
 pub enum ListenAddr {
     Tcp(SocketAddr),
@@ -32,18 +33,18 @@ impl FromStr for ListenAddr {
     type Err = anyhow::Error;
 
     fn from_str(url: &str) -> Result<Self> {
-        let (scheme, addr) = url
-            .split_once("://")
-            .context("expected tcp://IP:PORT or srt://IP:PORT")?;
-        let addr = addr.parse().context("expected an IP address and port")?;
+        const EXPECTED: &str = "expected tcp://IP:PORT or srt://IP:PORT";
+        let (scheme, addr) = url.split_once("://").context(EXPECTED)?;
+        let addr: SocketAddr = addr.parse().context("expected an IP address and port")?;
         match scheme {
             "tcp" => Ok(Self::Tcp(addr)),
             "srt" => Ok(Self::Srt(addr)),
-            _ => anyhow::bail!("expected tcp://IP:PORT or srt://IP:PORT"),
+            _ => anyhow::bail!(EXPECTED),
         }
     }
 }
 
+/// A bound socket that accepts one active encoder at a time.
 pub enum Listener {
     Tcp(TcpListener),
     Srt {
@@ -55,6 +56,7 @@ pub enum Listener {
 }
 
 impl ListenAddr {
+    /// Binds the listener and prints its actual address, including the port assigned for port 0.
     pub async fn bind(self) -> Result<Listener> {
         let listener = match self {
             Self::Tcp(addr) => Listener::Tcp(
@@ -88,7 +90,7 @@ enum Request {
 }
 
 impl Listener {
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Tcp(socket) => socket.local_addr(),
             Self::Srt { addr, .. } => Ok(*addr),
@@ -125,7 +127,7 @@ impl Request {
             Self::Tcp(stream) => receive(stream, distributor, fps, state).await,
             Self::Srt(request) => {
                 transition(state, Phase::Negotiating);
-                let socket = tokio::time::timeout(VIDEO_TIMEOUT, request.accept(None))
+                let socket = time::timeout(VIDEO_TIMEOUT, request.accept(None))
                     .await
                     .context("SRT handshake timed out")??;
                 let stream = StreamReader::new(socket.map(|packet| packet.map(|(_, bytes)| bytes)));
@@ -145,8 +147,7 @@ impl Request {
     }
 }
 
-const VIDEO_TIMEOUT: Duration = Duration::from_secs(10);
-
+/// Publisher state reported by the host dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -173,14 +174,14 @@ pub async fn run(
     state: watch::Sender<Phase>,
 ) -> Result<()> {
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (request, addr) = listener.accept().await?;
         info!(%addr, "publisher connected");
-        let receive = stream.serve(&distributor, fps, &state);
-        tokio::pin!(receive);
+        let active = request.serve(&distributor, fps, &state);
+        tokio::pin!(active);
         let result = loop {
             tokio::select! {
                 biased;
-                result = &mut receive => break result,
+                result = &mut active => break result,
                 incoming = listener.accept() => {
                     let (extra, peer) = incoming?;
                     extra.reject().await;
@@ -207,9 +208,9 @@ async fn receive(
     let mut chunk = vec![0; 64 * 1024];
     let mut deadline = Instant::now() + VIDEO_TIMEOUT;
     loop {
-        let n = timeout_at(deadline, stream.read(&mut chunk))
+        let n = time::timeout_at(deadline, stream.read(&mut chunk))
             .await
-            .context("no configured H.264 video for 10 seconds")??;
+            .with_context(video_timeout_message)??;
         if n == 0 {
             return ingest.finish(distributor);
         }
@@ -220,23 +221,37 @@ async fn receive(
             transition(state, Phase::Streaming);
             deadline = Instant::now() + VIDEO_TIMEOUT;
         } else if Instant::now() >= deadline {
-            anyhow::bail!("no configured H.264 video for 10 seconds");
+            anyhow::bail!(video_timeout_message());
         }
     }
 }
 
+fn video_timeout_message() -> String {
+    format!(
+        "no configured H.264 video for {} seconds",
+        VIDEO_TIMEOUT.as_secs()
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use clap::Parser;
+    use iroh::SecretKey;
+
     use indra_core::stream::Frame;
-    use tokio::{io::AsyncWriteExt, net::TcpStream};
+
+    use super::*;
 
     #[test]
-    fn listener_requires_an_explicit_transport_and_excludes_source() {
+    fn listener_requires_an_explicit_transport_and_socket_address() {
         for invalid in ["127.0.0.1:9000", "tcp://localhost", "http://127.0.0.1:80"] {
-            assert!(invalid.parse::<ListenAddr>().is_err());
+            assert!(invalid.parse::<ListenAddr>().is_err(), "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn listen_and_source_are_mutually_exclusive() {
+        use clap::Parser;
+
         assert!(
             crate::Cli::try_parse_from([
                 "indra",
@@ -255,13 +270,15 @@ mod tests {
     #[tokio::test]
     async fn tcp_flushes_fragmented_ts_and_restarts_identical_codecs_in_a_new_epoch() -> Result<()>
     {
+        use tokio::io::AsyncWriteExt;
+
         let listener = "tcp://127.0.0.1:0".parse::<ListenAddr>()?.bind().await?;
         let addr = listener.local_addr()?;
-        let distributor = Arc::new(Distributor::new(iroh::SecretKey::generate().public(), 1));
+        let distributor = Arc::new(Distributor::new(SecretKey::generate().public(), 1));
         let mut frames = distributor.subscribe();
         let (state, mut phases) = watch::channel(Phase::Waiting);
-        let driver = tokio::spawn(run(listener, distributor.clone(), 30, state));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let driver = tokio::spawn(run(listener, Arc::clone(&distributor), 30, state));
+        time::timeout(Duration::from_secs(5), async {
             let mut last_epoch = 0;
             for _ in 0..2 {
                 let mut publisher = TcpStream::connect(addr).await?;
@@ -294,16 +311,18 @@ mod tests {
     #[tokio::test]
     async fn srt_caller_can_publish_and_reconnect() -> Result<()> {
         use n0_future::SinkExt;
+        use srt_tokio::SrtSocket;
+
         let listener = "srt://127.0.0.1:0".parse::<ListenAddr>()?.bind().await?;
         let addr = listener.local_addr()?;
-        let distributor = Arc::new(Distributor::new(iroh::SecretKey::generate().public(), 1));
+        let distributor = Arc::new(Distributor::new(SecretKey::generate().public(), 1));
         let mut frames = distributor.subscribe();
         let (state, mut phases) = watch::channel(Phase::Waiting);
         let driver = tokio::spawn(run(listener, distributor, 30, state));
-        tokio::time::timeout(Duration::from_secs(12), async {
+        time::timeout(Duration::from_secs(12), async {
             let mut previous = 0;
             for _ in 0..2 {
-                let mut sender = srt_tokio::SrtSocket::builder().call(addr, None).await?;
+                let mut sender = SrtSocket::builder().call(addr, None).await?;
                 phases.wait_for(|p| *p == Phase::AwaitingConfig).await?;
                 sender
                     .send((
@@ -332,7 +351,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silent_publisher_releases_the_slot() {
         let (stream, _writer) = tokio::io::duplex(128);
-        let distributor = Distributor::new(iroh::SecretKey::generate().public(), 1);
+        let distributor = Distributor::new(SecretKey::generate().public(), 1);
         let state = watch::Sender::new(Phase::Waiting);
         let err = receive(stream, &distributor, 30, &state).await.unwrap_err();
         assert!(err.to_string().contains("no configured H.264"));

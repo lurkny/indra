@@ -1,15 +1,14 @@
-//! Frame sources for the host role.
-//!
-//! For M2 the only [`FrameSource`] is [`SyntheticSource`]: it makes
-//! patterned bytes so receivers can verify seq continuity and payload
-//! integrity. Real capture plugs in later behind the same trait.
+//! Paced frame sources for file playback and synthetic broadcasts.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use indra_core::stream::Frame;
 
+use indra_core::stream::{Frame, Stream};
+
+/// Supplies one frame per tick of the host's playback timer.
 pub trait FrameSource {
+    /// Advances the source and returns the next frame.
     fn next_frame(&mut self) -> Frame;
 
     /// How often to call [`Self::next_frame`].
@@ -27,6 +26,7 @@ pub struct SyntheticSource {
 }
 
 impl SyntheticSource {
+    /// Creates a test source that starts at sequence number zero.
     pub fn new(interval: Duration, payload_len: usize) -> Self {
         Self {
             interval,
@@ -43,7 +43,7 @@ impl FrameSource for SyntheticSource {
         Frame {
             seq,
             timestamp_ms: now_ms(),
-            stream: indra_core::stream::Stream::Video,
+            stream: Stream::Video,
             payload: synthetic_payload(seq, self.payload_len),
         }
     }
@@ -53,17 +53,16 @@ impl FrameSource for SyntheticSource {
     }
 }
 
-/// Deterministic patterned payload derived from `seq`, built directly in a
-/// `BytesMut` (no intermediate `Vec`).
+/// Generates `len` bytes of the test pattern for sequence number `seq`.
 pub fn synthetic_payload(seq: u64, len: usize) -> Bytes {
-    let mut payload = BytesMut::with_capacity(len);
-    payload.resize(len, 0);
+    let mut payload = BytesMut::zeroed(len);
     for (i, byte) in payload.iter_mut().enumerate() {
         *byte = pattern_byte(seq, i);
     }
     payload.freeze()
 }
 
+/// Checks each byte against the pattern for sequence number `seq`.
 pub fn verify_synthetic_payload(seq: u64, payload: &[u8]) -> bool {
     payload
         .iter()
@@ -110,7 +109,7 @@ mod tests {
         assert!(!verify_synthetic_payload(6, &payload));
 
         let mut corrupted = payload.to_vec();
-        corrupted[100] ^= 0xFF;
+        corrupted[100] ^= 0xff;
         assert!(!verify_synthetic_payload(5, &corrupted));
     }
 

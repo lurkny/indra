@@ -1,31 +1,25 @@
-//! Data plane: the `indra/stream/1` stream protocol.
+//! Subscriptions and media frames for the `/indra/stream/1` protocol.
 //!
-//! ## Wire format (v2)
+//! A [`Subscribe`] request consists of a 32-byte root public key and an
+//! eight-byte epoch. The parent replies with a [`StreamSession`] and frames.
 //!
-//! A frame is a fixed-size 24-byte header followed by the payload. The
-//! header carries the payload length, so no outer length prefix is needed:
+//! ## Frame format (v2)
 //!
-//! ```text
-//! offset  0              8                    16                   20   24
-//!         +--------------+--------------------+--------------------+-----+====== ...
-//!         | seq: u64 BE  | timestamp_ms: u64 BE | payload_len: u32 BE | stream: u8 | reserved: 3 | payload |
-//!         +--------------+--------------------+--------------------+-----+-----------+====== ...
-//! ```
+//! Each frame has a 24-byte header followed by the payload. Integers use big-endian order.
 //!
-//! - `seq`: monotonically increasing sequence number, PER STREAM, from 0.
-//! - `timestamp_ms`: media timestamp in milliseconds. In MPEG-TS ingest
-//!   mode this is the source PES PTS / 90 — the A/V sync clock. In Annex
-//!   B mode it is the nominal source time; synthetic mode uses wall-clock time.
-//! - `payload_len`: payload byte length. Must not exceed [`MAX_FRAME_LEN`].
-//!   Check it before any allocation trusts it.
-//! - `stream`: [`Stream`] tag (0 = video, 1 = audio). `reserved` must be 0.
+//! | Byte offset | Size in bytes | Field |
+//! | --- | --- | --- |
+//! | 0 | 8 | Sequence number within the audio or video stream |
+//! | 8 | 8 | Media timestamp in milliseconds |
+//! | 16 | 4 | Payload length, at most [`MAX_FRAME_LEN`] |
+//! | 20 | 1 | [`Stream`] tag (0 for video, 1 for audio) |
+//! | 21 | 3 | Reserved, all zero |
 //!
-//! Parsing uses [`zerocopy`] in place, so decoding from a [`Bytes`] is
-//! allocation-free: the payload is a `Bytes::slice` of the input. Encoding
-//! does exactly one allocation (header + payload in a single `BytesMut`).
-//!
-//! The [`Subscribe`] header has its own fixed-size 40-byte wire form
-//! (`root: [u8; 32] || epoch: u64 BE`).
+//! Use [`parse_header`] to check the length before allocating a payload buffer.
+//! [`Frame::decode`] reuses the input buffer without copying the payload.
+
+use std::error::Error;
+use std::fmt;
 
 use bytes::{Bytes, BytesMut};
 use iroh_base::EndpointId;
@@ -35,8 +29,10 @@ use zerocopy::{BigEndian, FromBytes, Immutable, IntoBytes, KnownLayout, U32, U64
 /// Maximum accepted frame payload size (16 MiB).
 pub const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
+/// Number of bytes before the payload in each frame.
 pub const FRAME_HEADER_LEN: usize = 24;
 
+/// Size of the complete subscription request in bytes.
 pub const SUBSCRIBE_LEN: usize = 40;
 
 /// Elementary stream a frame belongs to.
@@ -58,6 +54,7 @@ impl Stream {
         }
     }
 
+    /// Returns the tag used in [`FrameHeader::stream`].
     #[must_use]
     pub fn as_u8(self) -> u8 {
         self as u8
@@ -74,6 +71,7 @@ pub struct FrameHeader {
     pub seq: U64<BigEndian>,
     /// Media timestamp in milliseconds (source PTS in TS ingest mode).
     pub timestamp_ms: U64<BigEndian>,
+    /// Number of bytes after this header in the frame.
     pub payload_len: U32<BigEndian>,
     /// Stream tag: 0 = video, 1 = audio.
     pub stream: u8,
@@ -95,8 +93,26 @@ impl FrameHeader {
 
 /// Parses a frame header in place (zero-copy) from the front of `bytes`.
 ///
-/// Checks the payload length against [`MAX_FRAME_LEN`] so callers can trust
-/// it before they allocate or wait for more data.
+/// The payload can be absent or incomplete.
+///
+/// # Examples
+///
+/// Read the payload length before the rest of the frame arrives.
+///
+/// ```
+/// use indra_core::stream::{self, FRAME_HEADER_LEN};
+///
+/// let mut bytes = [0; FRAME_HEADER_LEN];
+/// bytes[16..20].copy_from_slice(&1024_u32.to_be_bytes());
+/// let header = stream::parse_header(&bytes)?;
+/// assert_eq!(header.payload_len.get(), 1024);
+/// # Ok::<(), stream::FrameError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`FrameError::Incomplete`] for a short header, [`FrameError::TooLong`]
+/// for an oversized payload, or [`FrameError::Codec`] for an invalid tag or reserved byte.
 pub fn parse_header(bytes: &[u8]) -> Result<&FrameHeader, FrameError> {
     let (header, _) = FrameHeader::ref_from_prefix(bytes).map_err(|_| FrameError::Incomplete)?;
     let payload_len = header.payload_len.get();
@@ -120,17 +136,19 @@ pub struct Frame {
     /// Media timestamp in milliseconds (source PTS in TS ingest mode,
     /// nominal source time for Annex B, wall-clock for synthetic data).
     pub timestamp_ms: u64,
+    /// The elementary stream that carries this frame.
     pub stream: Stream,
+    /// Encoded access unit or synthetic data, without the frame header.
     pub payload: Bytes,
 }
 
 impl Frame {
-    /// Encodes the frame for the wire. One allocation: header and payload in
-    /// a single `BytesMut`.
+    /// Writes the header and payload into one buffer.
     ///
     /// # Panics
     ///
     /// Panics if the payload exceeds [`MAX_FRAME_LEN`].
+    #[must_use]
     pub fn encode(&self) -> Bytes {
         assert!(
             self.payload.len() <= MAX_FRAME_LEN as usize,
@@ -148,9 +166,15 @@ impl Frame {
         buf.freeze()
     }
 
-    /// Decodes a [`Bytes`] that holds exactly one frame. Zero-copy: the
-    /// payload is a `Bytes::slice` of the input (a refcount bump, not a copy).
-    pub fn decode(bytes: Bytes) -> Result<Self, FrameError> {
+    /// Decodes one frame and reuses the input buffer for its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`parse_header`] error for an invalid header, [`FrameError::Incomplete`]
+    /// for a short payload, or [`FrameError::Trailing`] for extra bytes.
+    pub fn decode(mut bytes: Bytes) -> Result<Self, FrameError> {
+        use bytes::Buf as _;
+
         let header = *parse_header(&bytes)?;
         let payload_len = header.payload_len.get() as usize;
         let total = FRAME_HEADER_LEN + payload_len;
@@ -162,29 +186,29 @@ impl Frame {
                 len: bytes.len() - total,
             });
         }
-        let payload = bytes.slice(FRAME_HEADER_LEN..);
+        bytes.advance(FRAME_HEADER_LEN);
         Ok(Self {
             seq: header.seq.get(),
             timestamp_ms: header.timestamp_ms.get(),
             stream: Stream::from_u8(header.stream)?,
-            payload,
+            payload: bytes,
         })
     }
 }
 
 /// Header a watcher sends when it opens a stream subscription.
 ///
-/// Fixed-size wire form: `root` (32 raw public-key bytes) followed by
-/// `epoch` (big-endian u64) — [`SUBSCRIBE_LEN`] bytes total.
+/// The [`SUBSCRIBE_LEN`]-byte request contains the root public key followed by the epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscribe {
     /// The stream root (source) to subscribe to.
     pub root: EndpointId,
-    /// The stream epoch the watcher wants; zero requests the current epoch.
+    /// The requested stream epoch. Zero selects the current epoch.
     pub epoch: u64,
 }
 
 impl Subscribe {
+    /// Encodes the root and epoch as a fixed-size request.
     #[must_use]
     pub fn encode(&self) -> [u8; SUBSCRIBE_LEN] {
         let mut out = [0u8; SUBSCRIBE_LEN];
@@ -193,18 +217,22 @@ impl Subscribe {
         out
     }
 
+    /// Decodes exactly one subscription request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::Incomplete`] or [`FrameError::Trailing`] if the length
+    /// differs from [`SUBSCRIBE_LEN`], or [`FrameError::Codec`] for an invalid root.
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        if bytes.len() < SUBSCRIBE_LEN {
-            return Err(FrameError::Incomplete);
-        }
-        if bytes.len() > SUBSCRIBE_LEN {
+        let (key, rest) = bytes.split_first_chunk().ok_or(FrameError::Incomplete)?;
+        let (epoch, trailing) = rest.split_first_chunk().ok_or(FrameError::Incomplete)?;
+        if !trailing.is_empty() {
             return Err(FrameError::Trailing {
-                len: bytes.len() - SUBSCRIBE_LEN,
+                len: trailing.len(),
             });
         }
-        let raw: [u8; 32] = bytes[..32].try_into().unwrap();
-        let root = EndpointId::from_bytes(&raw).map_err(|_| FrameError::Codec)?;
-        let epoch = u64::from_be_bytes(bytes[32..SUBSCRIBE_LEN].try_into().unwrap());
+        let root = EndpointId::from_bytes(key).map_err(|_| FrameError::Codec)?;
+        let epoch = u64::from_be_bytes(*epoch);
         Ok(Self { root, epoch })
     }
 }
@@ -212,7 +240,7 @@ impl Subscribe {
 /// Video codec carried in a [`StreamHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
-    /// H.264/AVC; payloads are Annex B access units.
+    /// H.264/AVC video in Annex B access units.
     H264,
 }
 
@@ -221,14 +249,46 @@ pub enum Codec {
 pub struct AudioConfig {
     /// AAC `AudioSpecificConfig` (ISO/IEC 14496-3), from the first ADTS header.
     pub asc: Vec<u8>,
+    /// Sampling frequency in hertz.
     pub sample_rate: u32,
+    /// Number of audio channels.
     pub channels: u8,
+}
+
+impl AudioConfig {
+    // The two-byte AAC-LC configuration must agree with the advertised audio track.
+    fn validate(&self) -> Result<(), FrameError> {
+        const SAMPLE_RATES: [u32; 13] = [
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+            8_000, 7_350,
+        ];
+        let &[first, second] = self.asc.as_slice() else {
+            return Err(FrameError::Codec);
+        };
+        let object_type = first >> 3;
+        let rate_index = usize::from(((first & 7) << 1) | (second >> 7));
+        let channels = match (second >> 3) & 15 {
+            count @ 1..=6 => count,
+            7 => 8,
+            _ => return Err(FrameError::Codec),
+        };
+        if object_type != 2
+            || second & 7 != 0
+            || self.sample_rate > u32::from(u16::MAX)
+            || SAMPLE_RATES.get(rate_index) != Some(&self.sample_rate)
+            || self.channels != channels
+        {
+            return Err(FrameError::Codec);
+        }
+        Ok(())
+    }
 }
 
 /// Codec configuration carried directly in [`StreamSession`]. Watchers
 /// validate it before building an fMP4 initialization segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamHeader {
+    /// Video codec for this session.
     pub codec: Codec,
     /// H.264 SPS NAL bytes (starting at the NAL header byte, no start code).
     pub sps: Vec<u8>,
@@ -236,7 +296,7 @@ pub struct StreamHeader {
     pub pps: Vec<u8>,
     /// Nominal frames (access units) per second.
     pub fps: u32,
-    /// Audio configuration; `None` for video-only streams.
+    /// A video-only stream has no audio configuration.
     pub audio: Option<AudioConfig>,
 }
 
@@ -244,54 +304,34 @@ impl StreamHeader {
     /// Rejects unsupported or inconsistent codec settings before playback.
     ///
     /// # Errors
+    ///
     /// Returns [`FrameError::Codec`] for invalid AVC parameter-set lengths,
     /// frame rates, or unsupported AAC-LC configuration.
     pub fn validate(&self) -> Result<(), FrameError> {
         if !(1..=240).contains(&self.fps)
-            || !(4..=65535).contains(&self.sps.len())
+            || !(4..=usize::from(u16::MAX)).contains(&self.sps.len())
             || self.sps[0] & 31 != 7
             || self.pps.is_empty()
-            || self.pps.len() > 65535
+            || self.pps.len() > usize::from(u16::MAX)
             || self.pps[0] & 31 != 8
         {
             return Err(FrameError::Codec);
         }
         if let Some(audio) = &self.audio {
-            const RATES: [u32; 13] = [
-                96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
-                7350,
-            ];
-            let [a, b] = audio.asc.as_slice() else {
-                return Err(FrameError::Codec);
-            };
-            let index = usize::from(((a & 7) << 1) | (b >> 7));
-            let channel_config = (b >> 3) & 15;
-            let channels = if channel_config == 7 {
-                8
-            } else {
-                channel_config
-            };
-            if audio.sample_rate > 65535
-                || a >> 3 != 2
-                || b & 7 != 0
-                || channel_config == 0
-                || channel_config > 7
-                || RATES.get(index) != Some(&audio.sample_rate)
-                || audio.channels != channels
-            {
-                return Err(FrameError::Codec);
-            }
+            audio.validate()?;
         }
         Ok(())
     }
 }
 
-/// Subscription response. Epoch zero is reserved for requesting the latest session.
-/// `None` identifies a synthetic stream; codec settings are serialized only once.
+/// Subscription response sent once before the media frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSession {
+    /// Identity of the stream host.
     pub root: EndpointId,
+    /// Nonzero identifier for the active source session.
     pub epoch: u64,
+    /// Codec settings, or `None` for a synthetic source.
     pub header: Option<StreamHeader>,
 }
 
@@ -299,6 +339,7 @@ impl StreamSession {
     /// Serializes the session for the subscription handshake.
     ///
     /// # Errors
+    ///
     /// Returns a serialization error if postcard cannot encode the session.
     pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
         postcard::to_stdvec(self)
@@ -307,27 +348,34 @@ impl StreamSession {
     /// Decodes a session. Callers must validate the root, epoch and codec settings.
     ///
     /// # Errors
+    ///
     /// Returns a serialization error for malformed input.
     pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes(bytes)
     }
 }
 
-/// Errors from frame (de)coding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A malformed frame, subscription request, or codec configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
     /// The buffer does not yet hold a complete header or frame.
     Incomplete,
     /// The announced payload length exceeds [`MAX_FRAME_LEN`].
-    TooLong { len: usize },
+    TooLong {
+        /// Announced payload size in bytes.
+        len: usize,
+    },
     /// Trailing bytes after the end of the frame.
-    Trailing { len: usize },
+    Trailing {
+        /// Number of extra bytes.
+        len: usize,
+    },
     /// The bytes are not valid (e.g. an invalid public key).
     Codec,
 }
 
-impl std::fmt::Display for FrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Incomplete => write!(f, "incomplete frame"),
             Self::TooLong { len } => write!(f, "payload length {len} exceeds {MAX_FRAME_LEN}"),
@@ -337,10 +385,12 @@ impl std::fmt::Display for FrameError {
     }
 }
 
-impl std::error::Error for FrameError {}
+impl Error for FrameError {}
 
 #[cfg(test)]
 mod tests {
+    use iroh_base::SecretKey;
+
     use super::*;
 
     #[test]
@@ -350,7 +400,7 @@ mod tests {
                 seq: 7,
                 timestamp_ms: 1_234_567,
                 stream,
-                payload: Bytes::from(vec![0xAB; 3000]),
+                payload: Bytes::from(vec![0xab; 3000]),
             };
             let encoded = frame.encode();
             assert_eq!(encoded.len(), FRAME_HEADER_LEN + 3000);
@@ -462,15 +512,50 @@ mod tests {
     #[test]
     fn subscribe_roundtrip() {
         let header = Subscribe {
-            root: iroh_base::SecretKey::generate().public(),
+            root: SecretKey::generate().public(),
             epoch: 42,
         };
         let wire = header.encode();
+        assert_eq!(&wire[..32], header.root.as_bytes());
+        assert_eq!(&wire[32..], &header.epoch.to_be_bytes());
         let decoded = Subscribe::decode(&wire).unwrap();
         assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn subscription_requires_exactly_one_key_and_epoch() {
+        for len in 0..SUBSCRIBE_LEN {
+            assert_eq!(
+                Subscribe::decode(&[0; SUBSCRIBE_LEN][..len]),
+                Err(FrameError::Incomplete),
+                "accepted a {len}-byte subscription"
+            );
+        }
         assert_eq!(
-            Subscribe::decode(&wire[..SUBSCRIBE_LEN - 1]),
-            Err(FrameError::Incomplete)
+            Subscribe::decode(&[0; SUBSCRIBE_LEN + 3]),
+            Err(FrameError::Trailing { len: 3 })
         );
+    }
+
+    #[test]
+    fn aac_channel_configuration_seven_means_eight_channels() {
+        let mut audio = AudioConfig {
+            asc: vec![0x11, 0xb8],
+            sample_rate: 48_000,
+            channels: 8,
+        };
+        assert_eq!(audio.validate(), Ok(()));
+        audio.channels = 7;
+        assert_eq!(audio.validate(), Err(FrameError::Codec));
+    }
+
+    #[test]
+    fn aac_sample_rate_must_match_the_configuration() {
+        let audio = AudioConfig {
+            asc: vec![0x11, 0x90], // 48 kHz stereo
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        assert_eq!(audio.validate(), Err(FrameError::Codec));
     }
 }

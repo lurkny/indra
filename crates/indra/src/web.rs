@@ -16,42 +16,40 @@
 
 mod llhls;
 
-use std::{
-    collections::VecDeque,
-    convert::Infallible,
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::mem;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
-use axum::{
-    Router,
-    body::Body,
-    extract::{Path, State},
-    http::{StatusCode, header},
-    response::{Html, IntoResponse, Response},
-    routing::get,
-};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing;
 use bytes::Bytes;
-use indra_core::stream::{Frame, Stream, StreamHeader};
-use n0_future::{StreamExt, stream};
-use tokio::{
-    net::TcpListener,
-    sync::{broadcast, watch},
-};
+use n0_future::stream;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-use crate::{
-    annexb::parse_sps_dimensions,
-    data_plane::Distributor,
-    fmp4::{self, AudioTrackInfo, TIMESCALE, TrackSamples},
-};
+use indra_core::stream::{Frame, Stream, StreamHeader};
 
+use crate::annexb;
+use crate::data_plane::Distributor;
+use crate::fmp4::{self, AudioTrackInfo, AvccBuffer, TIMESCALE, TrackSamples};
+
+/// Default port for the local HTTP player.
 pub const DEFAULT_PORT: u16 = 8800;
 
 /// Segments kept in the sliding playlist window.
 const WINDOW: usize = 6;
 const PART_MS: u64 = 100;
+const VIDEO_TICKS_PER_MS: u64 = TIMESCALE as u64 / 1000;
+const AAC_FRAME_TICKS: u32 = 1024;
 /// Disconnect a local client that falls behind by this many fragments.
 const LIVE_QUEUE: usize = 8;
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
@@ -59,7 +57,7 @@ const MAX_PENDING_SECONDS: u64 = 10;
 
 const PLAYER_HTML: &str = include_str!("player.html");
 
-/// Shared remux state: codec config, init segment, sliding segment window.
+/// Codec settings and media shared by the segmenter and local HTTP clients.
 pub struct LiveState {
     inner: Mutex<LiveInner>,
     low_latency: bool,
@@ -72,24 +70,39 @@ struct VideoConfig {
 }
 
 impl VideoConfig {
-    fn new(header: &StreamHeader) -> Result<Self> {
+    fn try_new(header: &StreamHeader) -> Result<Self> {
         header.validate()?;
-        crate::annexb::warn_if_browser_incompatible(&header.sps);
-        let dims = parse_sps_dimensions(&header.sps).context("invalid SPS dimensions")?;
+        annexb::warn_if_browser_incompatible(&header.sps);
+        let (width, height) =
+            annexb::parse_sps_dimensions(&header.sps).context("invalid SPS dimensions")?;
+        let dimensions = 1..=u32::from(u16::MAX);
         anyhow::ensure!(
-            dims.0 > 0 && dims.1 > 0 && dims.0 <= u16::MAX.into() && dims.1 <= u16::MAX.into(),
+            dimensions.contains(&width) && dimensions.contains(&height),
             "unsupported video dimensions"
         );
-        let audio = header.audio.as_ref().map(|a| AudioTrackInfo {
-            asc: &a.asc,
-            sample_rate: a.sample_rate,
-            channels: a.channels,
+        let audio = header.audio.as_ref().map(|audio| AudioTrackInfo {
+            asc: &audio.asc,
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
         });
-        let init = fmp4::init_segment(&header.sps, &header.pps, dims.0, dims.1, audio)?;
+        let init = fmp4::init_segment(&header.sps, &header.pps, width, height, audio)?;
         Ok(Self {
             header: header.clone(),
             init,
         })
+    }
+
+    fn content_type(&self) -> String {
+        let sps = &self.header.sps;
+        let audio = if self.header.audio.is_some() {
+            ",mp4a.40.2"
+        } else {
+            ""
+        };
+        format!(
+            r#"video/mp4; codecs="avc1.{:02x}{:02x}{:02x}{audio}""#,
+            sps[1], sps[2], sps[3]
+        )
     }
 }
 
@@ -113,15 +126,16 @@ impl Playback {
         }
     }
 
-    fn origin_ms(&self) -> Option<u64> {
-        match self {
-            Self::Active { origin_ms, .. } => Some(*origin_ms),
-            _ => None,
-        }
+    fn video_dts(&self, timestamp_ms: u64) -> Option<u64> {
+        let Self::Active { origin_ms, .. } = self else {
+            return None;
+        };
+        let elapsed = timestamp_ms.saturating_sub(*origin_ms);
+        Some(elapsed.saturating_mul(VIDEO_TICKS_PER_MS))
     }
 
     fn start_at_keyframe(&mut self, ts_ms: u64) {
-        *self = match std::mem::take(self) {
+        *self = match mem::take(self) {
             Self::WaitingForKeyframe(config) => Self::Active {
                 config,
                 origin_ms: ts_ms,
@@ -160,6 +174,15 @@ struct Segment {
     parts: Vec<Part>,
 }
 
+impl Segment {
+    fn append_to_playlist(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        writeln!(out, "#EXTINF:{:.3},\n/seg/{}.m4s", self.duration, self.id)
+            .expect("writing to a String cannot fail");
+    }
+}
+
 #[derive(Clone)]
 struct Part {
     bytes: Bytes,
@@ -173,6 +196,7 @@ impl LiveState {
         Self::with_low_latency(false)
     }
 
+    /// Enables short fragments and the live MP4 endpoint when `low_latency` is set.
     pub fn with_low_latency(low_latency: bool) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(LiveInner::default()),
@@ -181,13 +205,21 @@ impl LiveState {
         })
     }
 
+    fn lock(&self) -> MutexGuard<'_, LiveInner> {
+        self.inner.lock().expect("playback lock poisoned")
+    }
+
     /// Installs validated configuration, resetting playback on an epoch change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid codec settings or a change within the same epoch.
     pub fn set_session(&self, epoch: u64, header: Option<&StreamHeader>) -> Result<()> {
         let playback = match header {
-            Some(header) => Playback::WaitingForKeyframe(VideoConfig::new(header)?),
+            Some(header) => Playback::WaitingForKeyframe(VideoConfig::try_new(header)?),
             None => Playback::Synthetic,
         };
-        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        let mut inner = self.lock();
         if inner.epoch == epoch && !matches!(inner.playback, Playback::Unconfigured) {
             anyhow::ensure!(
                 inner.playback.config().map(|c| &c.header) == header,
@@ -202,13 +234,8 @@ impl LiveState {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn set_header(&self, header: StreamHeader) -> Result<()> {
-        self.set_session(0, Some(&header))
-    }
-
     fn push_video(&self, avcc: Bytes, seq: u64, is_idr: bool, ts_ms: u64, epoch: u64) {
-        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        let mut inner = self.lock();
         if inner.epoch != epoch {
             return;
         }
@@ -219,8 +246,7 @@ impl LiveState {
             return;
         }
         let gap = inner.last_seq[0].is_some_and(|last| last.checked_add(1) != Some(seq));
-        let invalid_clock = inner.playback.origin_ms().is_some_and(|origin| {
-            let dts = ts_ms.saturating_sub(origin).saturating_mul(90);
+        let invalid_clock = inner.playback.video_dts(ts_ms).is_some_and(|dts| {
             let last = inner.pending.last_video_dts;
             dts <= last || dts - last > MAX_PENDING_SECONDS * u64::from(TIMESCALE)
         });
@@ -237,10 +263,9 @@ impl LiveState {
         if is_idr {
             inner.playback.start_at_keyframe(ts_ms);
         }
-        let Some(origin) = inner.playback.origin_ms() else {
+        let Some(dts) = inner.playback.video_dts(ts_ms) else {
             return;
         };
-        let dts = ts_ms.saturating_sub(origin).saturating_mul(90);
         let segment_start = *inner.segment_start.get_or_insert(dts);
         let end_segment = is_idr && dts - segment_start >= u64::from(TIMESCALE);
         let frames_per_part = (fps * PART_MS).div_ceil(1000);
@@ -252,16 +277,16 @@ impl LiveState {
         let end_part = !pending.video.is_empty()
             && (is_idr
                 || pending.video.len() as u64 >= frames_per_part
-                || dts - pending.video_start >= PART_MS * 2 * 90);
+                || dts - pending.video_start >= PART_MS * 2 * VIDEO_TICKS_PER_MS);
         if end_segment || self.low_latency && end_part {
             // Only the segmenter submits samples. Let HTTP clients read the
             // previous parts while the writer builds this one outside the lock.
             let discontinuity = inner.discontinuities;
             let sequence = inner.next_fragment;
-            let mut pending = std::mem::take(&mut inner.pending);
+            let mut pending = mem::take(&mut inner.pending);
             drop(inner);
             let part = pending.mux(sequence, dts);
-            inner = self.inner.lock().expect("playback lock poisoned");
+            inner = self.lock();
             if inner.epoch != epoch || inner.discontinuities != discontinuity {
                 return;
             }
@@ -288,37 +313,28 @@ impl LiveState {
     }
 
     fn push_audio(&self, sample: Bytes, seq: u64, ts_ms: u64, epoch: u64) {
-        let mut inner = self.inner.lock().expect("playback lock poisoned");
+        let mut inner = self.lock();
         if inner.epoch != epoch {
             return;
         }
-        let Playback::Active {
-            config,
-            origin_ms: origin,
-        } = &inner.playback
-        else {
+        let Playback::Active { config, origin_ms } = &inner.playback else {
             return;
         };
-        let Some(rate) = config
-            .header
-            .audio
-            .as_ref()
-            .map(|a| u64::from(a.sample_rate))
-        else {
+        let Some(audio) = &config.header.audio else {
             return;
         };
-        let origin = *origin;
-        if ts_ms < origin || inner.last_seq[1].is_some_and(|last| seq <= last) {
+        if ts_ms < *origin_ms || inner.last_seq[1].is_some_and(|last| seq <= last) {
             return;
         }
-        let source_dts = ts_ms.saturating_sub(origin).saturating_mul(rate) / 1000;
+        let rate = u64::from(audio.sample_rate);
+        let source_dts = ts_ms.saturating_sub(*origin_ms).saturating_mul(rate) / 1000;
         let gap = inner.last_seq[1].is_some_and(|last| last.checked_add(1) != Some(seq));
         let clock_jump =
             inner.last_seq[1].is_some() && source_dts.abs_diff(inner.audio_next_dts) > rate / 10;
         if gap
             || clock_jump
             || inner.pending_bytes.saturating_add(sample.len()) > MAX_PENDING_BYTES
-            || inner.audio_count >= rate * MAX_PENDING_SECONDS / 1024
+            || inner.audio_count >= rate * MAX_PENDING_SECONDS / u64::from(AAC_FRAME_TICKS)
         {
             inner.reset_timeline();
             self.updated.send_replace(());
@@ -330,64 +346,62 @@ impl LiveState {
         if inner.pending.audio.is_empty() {
             inner.pending.audio_start = inner.audio_next_dts;
         }
-        inner.audio_next_dts += 1024;
+        inner.audio_next_dts += u64::from(AAC_FRAME_TICKS);
         inner.last_seq[1] = Some(seq);
         inner.audio_count += 1;
         inner.pending_bytes += sample.len();
-        inner.pending.audio.push((1024, sample));
+        inner.pending.audio.push((AAC_FRAME_TICKS, sample));
     }
 
     fn playlist(&self) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         inner.playback.config()?;
         let first = inner.segments.front()?.id;
-        let target_duration = inner
-            .segments
-            .iter()
-            .map(|segment| segment.duration.ceil() as u32)
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let target_duration = inner.target_duration_secs();
         let epoch = inner.epoch;
         let discontinuities = inner.discontinuities;
         let mut out = format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-DISCONTINUITY-SEQUENCE:{discontinuities}\n#EXT-X-MAP:URI=\"/init/{epoch}.mp4\"\n"
+            "#EXTM3U\n\
+             #EXT-X-VERSION:7\n\
+             #EXT-X-TARGETDURATION:{target_duration}\n\
+             #EXT-X-MEDIA-SEQUENCE:{first}\n\
+             #EXT-X-DISCONTINUITY-SEQUENCE:{discontinuities}\n\
+             #EXT-X-MAP:URI=\"/init/{epoch}.mp4\"\n"
         );
-        for &Segment {
-            id: n,
-            duration: secs,
-            ..
-        } in &inner.segments
-        {
-            out.push_str(&format!("#EXTINF:{secs:.3},\n/seg/{n}.m4s\n"));
+        for segment in &inner.segments {
+            segment.append_to_playlist(&mut out);
         }
         Some(out)
     }
 
     #[cfg(test)]
     fn init_segment(&self) -> Option<Bytes> {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock()
             .playback
             .config()
-            .map(|c| c.init.clone())
+            .map(|config| config.init.clone())
     }
 
-    fn segment(&self, n: u32) -> Option<Segment> {
-        self.inner
-            .lock()
-            .unwrap()
-            .segments
-            .iter()
-            .find(|segment| segment.id == n)
-            .cloned()
+    fn segment(&self, id: u32) -> Option<Segment> {
+        self.lock().segment(id).cloned()
     }
 }
 
 impl LiveInner {
+    fn segment(&self, id: u32) -> Option<&Segment> {
+        self.segments.iter().find(|segment| segment.id == id)
+    }
+
+    /// Both HLS playlists use the longest complete segment, rounded up to whole seconds.
+    fn target_duration_secs(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|segment| segment.duration.ceil() as u64)
+            .fold(1, u64::max)
+    }
+
     fn reset_timeline(&mut self) {
-        self.playback = match std::mem::take(&mut self.playback) {
+        self.playback = match mem::take(&mut self.playback) {
             Playback::Active { config, .. } => {
                 self.discontinuities += 1;
                 Playback::WaitingForKeyframe(config)
@@ -414,7 +428,7 @@ impl LiveInner {
         self.segments.push_back(Segment {
             id: self.next_segment,
             duration: (end - start) as f32 / TIMESCALE as f32,
-            parts: std::mem::take(&mut self.parts),
+            parts: mem::take(&mut self.parts),
         });
         while self.segments.len() > WINDOW {
             self.segments.pop_front();
@@ -465,49 +479,53 @@ impl PendingPart {
 /// [`Distributor`], so it remuxes exactly what this node forwards.
 pub async fn run_segmenter(state: Arc<LiveState>, distributor: Arc<Distributor>) {
     let mut rx = distributor.subscribe();
-    let mut avcc = fmp4::AvccBuffer::default();
+    let mut avcc = AvccBuffer::default();
     loop {
-        match rx.recv().await {
-            Ok((epoch, wire)) => {
-                let frame = match Frame::decode(wire) {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        warn!("segmenter: undecodable frame: {err}");
-                        continue;
-                    }
-                };
-                match frame.stream {
-                    Stream::Video => {
-                        // One scan converts Annex B to AVCC and reports
-                        // IDR-ness (the cut point).
-                        let (sample, is_idr) = avcc.convert(&frame.payload);
-                        state.push_video(sample, frame.seq, is_idr, frame.timestamp_ms, epoch);
-                    }
-                    Stream::Audio => {
-                        state.push_audio(frame.payload, frame.seq, frame.timestamp_ms, epoch);
-                    }
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+        let (epoch, wire) = match rx.recv().await {
+            Ok(message) => message,
+            Err(RecvError::Lagged(skipped)) => {
                 warn!(skipped, "segmenter lagged behind the data plane");
+                continue;
             }
-            Err(broadcast::error::RecvError::Closed) => break,
+            Err(RecvError::Closed) => break,
+        };
+        let frame = match Frame::decode(wire) {
+            Ok(frame) => frame,
+            Err(err) => {
+                warn!("segmenter: undecodable frame: {err}");
+                continue;
+            }
+        };
+        match frame.stream {
+            Stream::Video => {
+                let (sample, is_idr) = avcc.convert(&frame.payload);
+                state.push_video(sample, frame.seq, is_idr, frame.timestamp_ms, epoch);
+            }
+            Stream::Audio => {
+                state.push_audio(frame.payload, frame.seq, frame.timestamp_ms, epoch);
+            }
         }
     }
 }
 
 /// Serves the player page, playlist, init segment, and media segments on
 /// 127.0.0.1. Falls back to an ephemeral port if `port` is taken. Opens
-/// the player page in a browser unless `no_open`. Runs until aborted or
-/// the server fails.
+/// the player page in a browser unless `no_open`.
+///
+/// # Errors
+///
+/// Returns an error if the listener cannot start, its address is unavailable,
+/// or the HTTP server fails.
 pub async fn serve(state: Arc<LiveState>, port: u16, no_open: bool) -> Result<()> {
     let mut app = Router::new()
-        .route("/", get(player))
-        .route("/stream.m3u8", get(playlist))
-        .route("/init/{name}", get(init))
-        .route("/seg/{name}", get(segment));
+        .route("/", routing::get(player))
+        .route("/stream.m3u8", routing::get(playlist))
+        .route("/init/{name}", routing::get(init))
+        .route("/seg/{name}", routing::get(segment));
     if state.low_latency {
-        app = app.route("/live.mp4", get(live_mp4)).merge(llhls::routes());
+        app = app
+            .route("/live.mp4", routing::get(live_mp4))
+            .merge(llhls::routes());
     }
     let app = app.with_state(state);
 
@@ -546,20 +564,11 @@ async fn player(State(state): State<Arc<LiveState>>) -> Html<String> {
 /// twice at the replay/live boundary. A fresh HTTP request starts a new MSE
 /// timeline after a reset, codec change or client overrun.
 async fn live_mp4(State(state): State<Arc<LiveState>>) -> Response {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock();
     let Some(config) = inner.playback.config() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sps = &config.header.sps;
-    let audio = if config.header.audio.is_some() {
-        ",mp4a.40.2"
-    } else {
-        ""
-    };
-    let mime = format!(
-        r#"video/mp4; codecs="avc1.{:02x}{:02x}{:02x}{audio}""#,
-        sps[1], sps[2], sps[3]
-    );
+    let mime = config.content_type();
     let mut start = vec![config.init.clone()];
     if let Some(index) = inner.parts.iter().rposition(|part| part.independent) {
         start.extend(inner.parts[index..].iter().map(|part| part.bytes.clone()));
@@ -608,7 +617,7 @@ async fn init(State(state): State<Arc<LiveState>>, Path(name): Path<String>) -> 
         .strip_suffix(".mp4")
         .and_then(|s| s.parse::<u64>().ok());
     let init = {
-        let inner = state.inner.lock().expect("playback lock poisoned");
+        let inner = state.lock();
         if epoch != Some(inner.epoch) {
             return StatusCode::NOT_FOUND.into_response();
         }
@@ -621,29 +630,31 @@ async fn init(State(state): State<Arc<LiveState>>, Path(name): Path<String>) -> 
 }
 
 async fn segment(State(state): State<Arc<LiveState>>, Path(name): Path<String>) -> Response {
-    // Route is /seg/{name}; the HLS URIs carry a .m4s suffix.
-    let n: Option<u32> = name.strip_suffix(".m4s").and_then(|n| n.parse().ok());
-    match n.and_then(|n| state.segment(n)) {
-        Some(segment) => {
-            // Ordinary HLS has one fragment. Low latency uses the same bytes
-            // for the live stream, its parts, and the complete HLS segment.
-            let body = if segment.parts.len() == 1 {
-                Body::from(segment.parts[0].bytes.clone())
-            } else {
-                Body::from_stream(
-                    stream::iter(segment.parts).map(|part| Ok::<_, Infallible>(part.bytes)),
-                )
-            };
-            ([(header::CONTENT_TYPE, "video/mp4")], body).into_response()
-        }
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let id: Option<u32> = name.strip_suffix(".m4s").and_then(|id| id.parse().ok());
+    let Some(segment) = id.and_then(|id| state.segment(id)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Ordinary HLS has one fragment. In low-latency mode stream the same
+    // parts as the live response without copying them into a single buffer.
+    let body = if let [part] = segment.parts.as_slice() {
+        Body::from(part.bytes.clone())
+    } else {
+        let chunks = segment
+            .parts
+            .into_iter()
+            .map(|part| Ok::<_, Infallible>(part.bytes));
+        Body::from_stream(stream::iter(chunks))
+    };
+    ([(header::CONTENT_TYPE, "video/mp4")], body).into_response()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use n0_future::StreamExt as _;
+
     use indra_core::stream::{AudioConfig, Codec};
+
+    use super::*;
 
     const SPS: &[u8] = &[
         0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
@@ -651,40 +662,41 @@ mod tests {
     ];
     const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
 
-    pub(super) fn current_header(state: &LiveState) -> StreamHeader {
-        let inner = state.inner.lock().unwrap();
+    fn current_header(state: &LiveState) -> StreamHeader {
+        let inner = state.lock();
         inner.playback.config().unwrap().header.clone()
     }
 
-    pub(super) fn state_with_header(fps: u32) -> Arc<LiveState> {
+    pub(super) fn video_header(fps: u32) -> StreamHeader {
+        StreamHeader {
+            codec: Codec::H264,
+            sps: SPS.to_vec(),
+            pps: PPS.to_vec(),
+            fps,
+            audio: None,
+        }
+    }
+
+    fn av_header(fps: u32) -> StreamHeader {
+        StreamHeader {
+            audio: Some(AudioConfig {
+                asc: vec![0x11, 0x90],
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            ..video_header(fps)
+        }
+    }
+
+    fn state_with_header(fps: u32) -> Arc<LiveState> {
         let state = LiveState::new();
-        state
-            .set_header(StreamHeader {
-                codec: Codec::H264,
-                sps: SPS.to_vec(),
-                pps: PPS.to_vec(),
-                fps,
-                audio: None,
-            })
-            .unwrap();
+        state.set_session(0, Some(&video_header(fps))).unwrap();
         state
     }
 
     fn state_with_av_header(fps: u32) -> Arc<LiveState> {
         let state = LiveState::new();
-        state
-            .set_header(StreamHeader {
-                codec: Codec::H264,
-                sps: SPS.to_vec(),
-                pps: PPS.to_vec(),
-                fps,
-                audio: Some(AudioConfig {
-                    asc: vec![0x11, 0x90],
-                    sample_rate: 48_000,
-                    channels: 2,
-                }),
-            })
-            .unwrap();
+        state.set_session(0, Some(&av_header(fps))).unwrap();
         state
     }
 
@@ -712,7 +724,7 @@ mod tests {
         }
         // IDRs at 2,6,10,14,18,22 → segments [2-5],[6-9],[10-13],[14-17],
         // [18-21] = 5 complete segments, [22-25] pending.
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock();
         assert_eq!(inner.segments.len(), 5);
         assert_eq!(inner.pending.video.len(), 4);
         // Each segment spans 4 AUs = 2 s at fps 2.
@@ -750,7 +762,7 @@ mod tests {
         state.push_video(au(1), 0, true, 0, 0);
         state.push_video(au(1), 0, false, 0, 0);
         state.push_video(au(2), 3, false, 1500, 0);
-        assert!(state.inner.lock().unwrap().pending.video.is_empty());
+        assert!(state.lock().pending.video.is_empty());
         state.push_video(au(3), 4, true, 2000, 0);
         state.push_video(au(4), 5, false, 2500, 0);
         state.push_video(au(5), 6, true, 3000, 0);
@@ -760,7 +772,7 @@ mod tests {
                 .unwrap()
                 .contains("#EXT-X-DISCONTINUITY-SEQUENCE:1")
         );
-        assert_eq!(state.inner.lock().unwrap().segments[0].duration, 1.0);
+        assert_eq!(state.lock().segments[0].duration, 1.0);
     }
 
     #[test]
@@ -776,7 +788,7 @@ mod tests {
         state.push_video(au(3), 2, true, 1000, 0); // IDR → cut segment 0
         state.push_audio(Bytes::from_static(b"a3"), 3, 142, 0);
 
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock();
         assert_eq!(inner.segments.len(), 1);
         // Pre-IDR audio is dropped. The first two accepted samples are
         // included in segment 0; the sample after the cut remains pending.
@@ -810,8 +822,8 @@ mod tests {
             live_mp4(State(state.clone())).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        let header = current_header(&state_with_header(10));
-        state.set_header(header.clone()).unwrap();
+        let header = video_header(10);
+        state.set_session(0, Some(&header)).unwrap();
         for i in 0..10 {
             state.push_video(au(i as u8), i, i % 5 == 0, ts(i, 10), 0);
         }
@@ -836,7 +848,7 @@ mod tests {
         state.push_video(au(11), 11, false, 1100, 0);
         state.set_session(1, Some(&header)).unwrap();
         assert!(stream.next().await.is_none());
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock();
         assert!(inner.parts.is_empty());
         assert!(inner.segments.is_empty());
         assert_eq!(inner.next_segment, 2);
@@ -845,9 +857,7 @@ mod tests {
     #[tokio::test]
     async fn slow_clients_and_lost_video_end_the_live_response() {
         let state = LiveState::with_low_latency(true);
-        state
-            .set_header(current_header(&state_with_header(10)))
-            .unwrap();
+        state.set_session(0, Some(&video_header(10))).unwrap();
         let mut slow = live_mp4(State(state.clone()))
             .await
             .into_body()
@@ -866,15 +876,13 @@ mod tests {
         );
         state.push_video(au(42), 42, false, 4200, 0);
         assert!(fresh.next().await.is_none());
-        assert!(state.inner.lock().unwrap().parts.is_empty());
+        assert!(state.lock().parts.is_empty());
     }
 
     #[tokio::test]
     async fn live_parts_share_bytes_and_timing_with_complete_hls_segment() {
         let state = LiveState::with_low_latency(true);
-        state
-            .set_header(current_header(&state_with_av_header(30)))
-            .unwrap();
+        state.set_session(0, Some(&av_header(30))).unwrap();
         let response = live_mp4(State(state.clone())).await;
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
@@ -992,33 +1000,26 @@ mod tests {
     #[test]
     fn audio_44100_clock_is_exact_and_preserves_initial_offset() {
         let state = LiveState::new();
-        state
-            .set_header(StreamHeader {
-                codec: Codec::H264,
-                sps: SPS.to_vec(),
-                pps: PPS.to_vec(),
-                fps: 1,
-                audio: Some(AudioConfig {
-                    asc: vec![0x12, 0x10],
-                    sample_rate: 44_100,
-                    channels: 2,
-                }),
-            })
-            .unwrap();
+        let header = StreamHeader {
+            audio: Some(AudioConfig {
+                asc: vec![0x12, 0x10],
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+            ..video_header(1)
+        };
+        state.set_session(0, Some(&header)).unwrap();
         state.push_video(au(0), 0, true, 0, 0);
         for seq in 0..44_100u64 {
             let ts = 100 + seq * 1024 * 1000 / 44_100;
             let vseq = ts / 1000;
-            if state.inner.lock().unwrap().last_seq[0] != Some(vseq) {
+            if state.lock().last_seq[0] != Some(vseq) {
                 state.push_video(au(0), vseq, true, vseq * 1000, 0);
             }
             state.push_audio(Bytes::from_static(b"aac"), seq, ts, 0);
         }
-        assert_eq!(
-            state.inner.lock().unwrap().audio_next_dts,
-            4410 + 44100 * 1024
-        );
-        let inner = state.inner.lock().unwrap();
+        assert_eq!(state.lock().audio_next_dts, 4410 + 44_100 * 1024);
+        let inner = state.lock();
         for segment in &inner.segments {
             let audio = traf_timings(&segment.parts[0].bytes)
                 .into_iter()
@@ -1072,7 +1073,7 @@ mod tests {
         state.set_session(2, Some(&header)).unwrap();
         state.push_video(au(3), 2, false, 2000, 2);
         assert!(matches!(
-            state.inner.lock().unwrap().playback,
+            state.lock().playback,
             Playback::WaitingForKeyframe(_)
         ));
     }
@@ -1085,7 +1086,7 @@ mod tests {
         let header = current_header(&state);
         state.set_session(2, Some(&header)).unwrap();
         state.push_video(au(0), 502, true, 502_000, 0); // queued old epoch
-        assert!(state.inner.lock().unwrap().pending.video.is_empty());
+        assert!(state.lock().pending.video.is_empty());
         state.push_video(au(0), 0, true, 0, 2);
         state.push_video(au(0), 1, true, 1000, 2);
         assert!(state.segment(0).is_none());
@@ -1099,13 +1100,11 @@ mod tests {
     fn missing_keyframes_cannot_grow_pending_video_forever() {
         for low_latency in [false, true] {
             let state = LiveState::with_low_latency(low_latency);
-            state
-                .set_header(current_header(&state_with_header(1)))
-                .unwrap();
+            state.set_session(0, Some(&video_header(1))).unwrap();
             for seq in 0..100 {
                 state.push_video(au(0), seq, seq == 0, seq * 1000, 0);
             }
-            let inner = state.inner.lock().unwrap();
+            let inner = state.lock();
             assert!(inner.pending.video.is_empty());
             assert!(inner.parts.is_empty());
         }

@@ -1,11 +1,8 @@
-//! indra: p2p live-video distribution over iroh.
+//! Indra distributes live video over iroh.
 //!
-//! - `indra host` runs a stream host: persistent identity, gossip control
-//!   plane, a media source (synthetic, file, stdin, or network), and
-//!   a join ticket.
-//! - `indra watch` subscribes to a host, or to another watcher via
-//!   `--parent-ticket`. It re-serves the frame stream to its own children
-//!   and remuxes it for browser playback over local HTTP.
+//! - `indra host` publishes a stream and prints a join ticket.
+//! - `indra watch` subscribes to a parent, forwards the stream to children,
+//!   and optionally serves a local player.
 
 mod annexb;
 mod dashboard;
@@ -19,41 +16,45 @@ mod tree;
 mod ts;
 mod web;
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use bytes::BytesMut;
-use clap::{Parser, Subcommand, ValueEnum};
-use data_plane::Distributor;
-use indra_core::{
-    STREAM_ALPN,
-    control::{self, ControlMessage},
-};
-use iroh::{
-    Endpoint, EndpointId, RelayMode, SecretKey,
-    address_lookup::memory::MemoryLookup,
-    endpoint::{Connection, presets},
-    protocol::{AcceptError, ProtocolHandler, Router},
-};
-use iroh_gossip::{
-    api::{Event, GossipReceiver, GossipSender},
-    net::{GOSSIP_ALPN, Gossip},
-};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::{Connection, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
+use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
+use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+use iroh_gossip::proto::TopicId;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_tickets::endpoint::EndpointTicket;
-use source::{FrameSource, SyntheticSource};
-use tokio::sync::mpsc;
+use n0_future::StreamExt as _;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time;
 use tracing::{info, warn};
-use web::LiveState;
+
+use indra_core::STREAM_ALPN;
+use indra_core::control::{self, ControlMessage};
+
+use crate::annexb::AnnexBSource;
+use crate::dashboard::Dashboard;
+use crate::data_plane::Distributor;
+use crate::ingest::{Format, Ingest};
+use crate::network::NetworkPaths;
+use crate::publisher::{ListenAddr, Phase};
+use crate::source::{FrameSource, SyntheticSource};
+use crate::tree::{HeartbeatNonce, TreeEvent, TreeNode};
+use crate::web::LiveState;
 
 /// Synthetic source frame interval.
 const SOURCE_INTERVAL: Duration = Duration::from_millis(100);
-/// Synthetic frame payload size (2 KiB → ~20 KiB/s per stream).
+/// A 2 KiB payload gives a synthetic stream rate of 20 KiB/s.
 const SOURCE_PAYLOAD_LEN: usize = 2048;
 
 #[derive(Parser)]
@@ -66,52 +67,58 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run a stream host.
-    Host {
-        /// File holding the host's persistent secret key. Created on first run.
-        #[arg(long)]
-        key_file: PathBuf,
-        /// Maximum number of children to serve.
-        #[arg(long, default_value_t = 8)]
-        capacity: u32,
-        /// Accept MPEG-TS from one encoder at tcp://IP:PORT or srt://IP:PORT.
-        #[arg(long, conflicts_with = "source")]
-        listen: Option<publisher::ListenAddr>,
-        /// Serve the local health and topology dashboard on 127.0.0.1 (0 picks a port).
-        #[arg(long)]
-        dashboard_port: Option<u16>,
-        #[command(flatten)]
-        network: NetworkOptions,
-        /// Loop an Annex B file, or use - for live Annex B or MPEG-TS from stdin.
-        /// With neither source nor listener the host generates a test pattern.
-        #[arg(long)]
-        source: Option<PathBuf>,
-        /// Nominal video frame rate for file and live sources.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
-        fps: u32,
-    },
+    Host(HostOptions),
     /// Watch a stream, given a host ticket.
-    Watch {
-        /// Ticket printed by `indra host`. Bootstraps gossip. If
-        /// `--parent-ticket` is not given, this is also the initial
-        /// data-plane parent.
-        #[arg(long)]
-        ticket: String,
-        #[command(flatten)]
-        network: NetworkOptions,
-        /// Ticket of another watcher to subscribe to instead of the host.
-        /// Pins the parent and turns off automatic selection and healing.
-        #[arg(long)]
-        parent_ticket: Option<String>,
-        /// Maximum number of children to serve; announced to potential
-        /// children as available capacity.
-        #[arg(long, default_value_t = 4)]
-        capacity: u32,
-        #[command(flatten)]
-        playback: PlaybackOptions,
-    },
+    Watch(WatchOptions),
 }
 
-#[derive(clap::Args)]
+#[derive(Args)]
+struct HostOptions {
+    /// File holding the host's persistent secret key. Created on first run.
+    #[arg(long)]
+    key_file: PathBuf,
+    /// Maximum number of children to serve.
+    #[arg(long, default_value_t = 8)]
+    capacity: u32,
+    /// Accept MPEG-TS from one encoder at tcp://IP:PORT or srt://IP:PORT.
+    #[arg(long, conflicts_with = "source")]
+    listen: Option<ListenAddr>,
+    /// Serve the local health and topology dashboard on 127.0.0.1 (0 picks a port).
+    #[arg(long)]
+    dashboard_port: Option<u16>,
+    #[command(flatten)]
+    network: NetworkOptions,
+    /// Loop an Annex B file, or use - for live Annex B or MPEG-TS from stdin.
+    /// With neither source nor listener the host generates a test pattern.
+    #[arg(long)]
+    source: Option<PathBuf>,
+    /// Nominal video frame rate for file and live sources.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
+    fps: u32,
+}
+
+#[derive(Args)]
+struct WatchOptions {
+    /// Ticket printed by `indra host`. Bootstraps gossip. If
+    /// `--parent-ticket` is not given, this is also the initial
+    /// data-plane parent.
+    #[arg(long)]
+    ticket: String,
+    #[command(flatten)]
+    network: NetworkOptions,
+    /// Ticket of another watcher to subscribe to instead of the host.
+    /// Pins the parent and turns off automatic selection and healing.
+    #[arg(long)]
+    parent_ticket: Option<String>,
+    /// Maximum number of children to serve; announced to potential
+    /// children as available capacity.
+    #[arg(long, default_value_t = 4)]
+    capacity: u32,
+    #[command(flatten)]
+    playback: PlaybackOptions,
+}
+
+#[derive(Args)]
 struct NetworkOptions {
     /// Disable relays for local or LAN broadcasts.
     #[arg(long, value_enum, default_value_t = RelayModeArg::Default)]
@@ -121,7 +128,7 @@ struct NetworkOptions {
     upload_kbps: Option<u32>,
 }
 
-#[derive(clap::Args)]
+#[derive(Args)]
 struct PlaybackOptions {
     /// HTTP port on 127.0.0.1. If busy, use a free port and print its URL.
     #[arg(long, default_value_t = web::DEFAULT_PORT)]
@@ -152,8 +159,7 @@ impl From<RelayModeArg> for RelayMode {
     }
 }
 
-/// Server side of the `indra/stream/1` data-plane protocol: registers each
-/// incoming connection as a child of the shared [`Distributor`].
+/// Registers incoming media connections as children of the shared [`Distributor`].
 #[derive(Debug, Clone)]
 struct StreamProtocol {
     distributor: Arc<Distributor>,
@@ -171,101 +177,73 @@ impl ProtocolHandler for StreamProtocol {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let cli = Cli::parse();
-
-    match cli.command {
-        Command::Host {
-            key_file,
-            capacity,
-            source,
-            listen,
-            dashboard_port,
-            network,
-            fps,
-        } => {
-            host(
-                &key_file,
-                capacity,
-                source.as_deref(),
-                listen,
-                dashboard_port,
-                network,
-                fps,
-            )
-            .await
-        }
-        Command::Watch {
-            ticket,
-            network,
-            parent_ticket,
-            capacity,
-            playback,
-        } => {
-            watch(
-                &ticket,
-                network,
-                parent_ticket.as_deref(),
-                capacity,
-                playback,
-            )
-            .await
-        }
+    match Cli::parse().command {
+        Command::Host(options) => run_host(options).await,
+        Command::Watch(options) => run_watcher(options).await,
     }
 }
 
-async fn host(
-    key_file: &Path,
-    capacity: u32,
-    source_path: Option<&Path>,
-    listen: Option<publisher::ListenAddr>,
-    dashboard_port: Option<u16>,
-    network: NetworkOptions,
-    fps: u32,
-) -> Result<()> {
-    let listener = match listen {
+// Hosts and watchers serve the same protocols to downstream peers.
+fn start_protocols(endpoint: &Endpoint, distributor: Arc<Distributor>) -> (Gossip, Router) {
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let router = Router::builder(endpoint.clone())
+        .accept(GOSSIP_ALPN, gossip.clone())
+        .accept(STREAM_ALPN, StreamProtocol { distributor })
+        .accept(iroh_ping::ALPN, iroh_ping::Ping::new())
+        .spawn();
+    (gossip, router)
+}
+
+async fn run_until_shutdown(router: Router, mut tasks: JoinSet<()>) -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    info!("shutting down");
+    router
+        .shutdown()
+        .await
+        .context("shut down protocol router")?;
+    tasks.shutdown().await;
+    Ok(())
+}
+
+async fn run_host(options: HostOptions) -> Result<()> {
+    let source_path = options.source.as_deref();
+    let fps = options.fps;
+    let listener = match options.listen {
         Some(addr) => Some(addr.bind().await?),
         None => None,
     };
-    let secret_key = load_or_generate_key(key_file)?;
+    let secret_key = load_or_generate_key(&options.key_file)?;
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
-        .relay_mode(network.relay_mode.into())
+        .relay_mode(options.network.relay_mode.into())
         .address_lookup(MdnsAddressLookup::builder())
         .bind()
         .await
         .context("failed to bind endpoint")?;
     info!(id = %endpoint.id(), "endpoint bound");
 
-    let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor =
-        Arc::new(Distributor::new(endpoint.id(), capacity).with_upload_budget(network.upload_kbps));
-    let router = Router::builder(endpoint.clone())
-        .accept(GOSSIP_ALPN, gossip.clone())
-        .accept(
-            STREAM_ALPN,
-            StreamProtocol {
-                distributor: distributor.clone(),
-            },
-        )
-        .accept(iroh_ping::ALPN, iroh_ping::Ping::new())
-        .spawn();
+    let distributor = Arc::new(
+        Distributor::new(endpoint.id(), options.capacity)
+            .with_upload_budget(options.network.upload_kbps),
+    );
+    let (gossip, router) = start_protocols(&endpoint, Arc::clone(&distributor));
 
     // Wait for a home-relay connection so the ticket below has usable
     // addressing information.
-    if !matches!(network.relay_mode, RelayModeArg::Disabled) {
+    if !matches!(options.network.relay_mode, RelayModeArg::Disabled) {
         endpoint.online().await;
     }
     let ticket = EndpointTicket::new(endpoint.addr());
     println!("host ticket: {ticket}");
 
-    let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&endpoint.id()));
+    let topic = TopicId::from_bytes(control::control_topic(&endpoint.id()));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
-    let (state, phases) = tokio::sync::watch::channel(publisher::Phase::Waiting);
-    let dashboard = if let Some(port) = dashboard_port {
-        let source = match (listen, source_path) {
-            (Some(publisher::ListenAddr::Tcp(_)), _) => "TCP",
-            (Some(publisher::ListenAddr::Srt(_)), _) => "SRT",
+    let (state, phases) = watch::channel(Phase::Waiting);
+    let dashboard = if let Some(port) = options.dashboard_port {
+        let source = match (options.listen, source_path) {
+            (Some(ListenAddr::Tcp(_)), _) => "TCP",
+            (Some(ListenAddr::Srt(_)), _) => "SRT",
             (_, Some(path)) if path == Path::new("-") => "Stdin",
             (_, Some(_)) => "File",
             _ => "Synthetic",
@@ -274,75 +252,62 @@ async fn host(
             dashboard::start(
                 port,
                 endpoint.id(),
-                distributor.clone(),
+                Arc::clone(&distributor),
                 source,
-                listen.map(|_| phases),
+                options.listen.map(|_| phases),
             )
             .await?,
         )
     } else {
         None
     };
-    let logger = tokio::spawn(log_gossip_events(receiver, dashboard));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(log_gossip_events(receiver, dashboard));
 
-    let driver = if let Some(listener) = listener {
-        let distributor = distributor.clone();
-        tokio::spawn(async move {
+    if let Some(listener) = listener {
+        let distributor = Arc::clone(&distributor);
+        tasks.spawn(async move {
             if let Err(err) = publisher::run(listener, distributor, fps, state).await {
                 warn!("publisher listener ended: {err:#}");
             }
-        })
+        });
     } else {
         match source_path {
             Some(path) if path == Path::new("-") => {
-                tokio::spawn(run_live_source(distributor.clone(), fps))
+                tasks.spawn(run_live_source(Arc::clone(&distributor), fps));
             }
             Some(path) => {
-                let source = annexb::AnnexBSource::open(path, fps)
+                let source = AnnexBSource::open(path, fps)
                     .with_context(|| format!("failed to open source {}", path.display()))?;
                 info!(aus = source.au_count(), "streaming file source");
                 distributor.set_header(Some(source.stream_header()))?;
-                tokio::spawn(run_source(source, distributor.clone()))
+                tasks.spawn(run_source(source, Arc::clone(&distributor)));
             }
             None => {
                 distributor.set_header(None)?;
-                tokio::spawn(run_source(
+                tasks.spawn(run_source(
                     SyntheticSource::new(SOURCE_INTERVAL, SOURCE_PAYLOAD_LEN),
-                    distributor.clone(),
-                ))
+                    Arc::clone(&distributor),
+                ));
             }
         }
-    };
-    let announcer = tokio::spawn(host_announce_loop(sender, endpoint.id(), distributor));
-
-    tokio::signal::ctrl_c().await?;
-    info!("shutting down");
-    router
-        .shutdown()
-        .await
-        .context("shut down protocol router")?;
-    logger.abort();
-    driver.abort();
-    announcer.abort();
-    Ok(())
+    }
+    tasks.spawn(host_announce_loop(sender, endpoint.id(), distributor));
+    run_until_shutdown(router, tasks).await
 }
 
-/// Reads a live stream from stdin and publishes frames as they arrive. No
-/// pacing here: the producer (live capture, or `ffmpeg -re`) paces in real
-/// time. Detects the container: MPEG-TS (0x47 sync every 188 bytes) is
-/// demuxed to H.264 video + AAC audio; anything else is raw H.264 Annex B.
-/// On EOF, publishing stops but the process keeps serving children.
+/// The stdin producer sets the pace. At EOF the host keeps serving its children.
 async fn run_live_source(distributor: Arc<Distributor>, fps: u32) {
     use tokio::io::AsyncReadExt as _;
 
     let mut stdin = tokio::io::stdin();
-    let mut initial = BytesMut::new();
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0; 64 * 1024];
+    let mut initial_len = 0;
     // Read ahead until the format is known (or EOF).
-    while initial.len() < ts::TS_DETECT_LEN * 2 {
-        match stdin.read(&mut chunk).await {
+    while initial_len < ts::TS_DETECT_LEN * 2 {
+        match stdin.read(&mut chunk[initial_len..]).await {
             Ok(0) => break,
-            Ok(n) => initial.extend_from_slice(&chunk[..n]),
+            Ok(n) => initial_len += n,
             Err(err) => {
                 warn!("stdin read error: {err}; still serving children");
                 return;
@@ -350,14 +315,14 @@ async fn run_live_source(distributor: Arc<Distributor>, fps: u32) {
         }
     }
 
-    let format = if ts::looks_like_ts(&initial) {
-        ingest::Format::TransportStream
+    let format = if ts::looks_like_ts(&chunk[..initial_len]) {
+        Format::TransportStream
     } else {
-        ingest::Format::AnnexB
+        Format::AnnexB
     };
-    let mut ingest = ingest::Ingest::new(format, fps);
+    let mut ingest = Ingest::new(format, fps);
     let result: Result<()> = async {
-        ingest.feed(&initial, &distributor)?;
+        ingest.feed(&chunk[..initial_len], &distributor)?;
         loop {
             let n = stdin.read(&mut chunk).await.context("read live source")?;
             if n == 0 {
@@ -378,8 +343,8 @@ async fn host_announce_loop(
     self_id: EndpointId,
     distributor: Arc<Distributor>,
 ) {
-    let mut tick = tokio::time::interval(tree::ANNOUNCE_INTERVAL);
-    let mut heartbeat_nonce = tree::HeartbeatNonce::new(&self_id);
+    let mut tick = time::interval(tree::ANNOUNCE_INTERVAL);
+    let mut heartbeat_nonce = HeartbeatNonce::new(&self_id);
     loop {
         tick.tick().await;
         tree::broadcast_control(
@@ -396,9 +361,8 @@ async fn host_announce_loop(
     }
 }
 
-async fn run_source<S: FrameSource>(source: S, distributor: Arc<Distributor>) {
-    let mut source = source;
-    let mut interval = tokio::time::interval(source.interval());
+async fn run_source(mut source: impl FrameSource, distributor: Arc<Distributor>) {
+    let mut interval = time::interval(source.interval());
     loop {
         interval.tick().await;
         let frame = source.next_frame();
@@ -413,15 +377,11 @@ async fn run_source<S: FrameSource>(source: S, distributor: Arc<Distributor>) {
     }
 }
 
-async fn watch(
-    ticket: &str,
-    network: NetworkOptions,
-    parent_ticket: Option<&str>,
-    capacity: u32,
-    playback: PlaybackOptions,
-) -> Result<()> {
-    let ticket: EndpointTicket = ticket.parse().context("invalid ticket")?;
-    let parent_ticket = parent_ticket
+async fn run_watcher(options: WatchOptions) -> Result<()> {
+    let playback = options.playback;
+    let ticket: EndpointTicket = options.ticket.parse().context("invalid ticket")?;
+    let parent_ticket = options
+        .parent_ticket
         .map(|t| t.parse::<EndpointTicket>().context("invalid parent ticket"))
         .transpose()?;
     let root = ticket.endpoint_addr().id;
@@ -434,11 +394,11 @@ async fn watch(
         memory_lookup.add_endpoint_info(parent.endpoint_addr().clone());
     }
 
-    let relay_mode: RelayMode = network.relay_mode.into();
-    let paths = network::NetworkPaths::default();
+    let relay_mode = options.network.relay_mode;
+    let paths = NetworkPaths::default();
     let endpoint = Endpoint::builder(presets::N0)
         .hooks(paths.clone())
-        .relay_mode(relay_mode.clone())
+        .relay_mode(relay_mode.into())
         .address_lookup(memory_lookup)
         .address_lookup(MdnsAddressLookup::builder())
         .bind()
@@ -446,38 +406,32 @@ async fn watch(
         .context("failed to bind endpoint")?;
     info!(id = %endpoint.id(), "endpoint bound");
 
-    let gossip = Gossip::builder().spawn(endpoint.clone());
-    let distributor =
-        Arc::new(Distributor::new(root, capacity).with_upload_budget(network.upload_kbps));
-    let router = Router::builder(endpoint.clone())
-        .accept(GOSSIP_ALPN, gossip.clone())
-        .accept(
-            STREAM_ALPN,
-            StreamProtocol {
-                distributor: distributor.clone(),
-            },
-        )
-        .accept(iroh_ping::ALPN, iroh_ping::Ping::new())
-        .spawn();
+    let distributor = Arc::new(
+        Distributor::new(root, options.capacity).with_upload_budget(options.network.upload_kbps),
+    );
+    let (gossip, router) = start_protocols(&endpoint, Arc::clone(&distributor));
 
     // Receiving from a known parent need not wait for our own relay address.
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = JoinSet::new();
     let local = endpoint.clone();
     tasks.spawn(async move {
-        if !matches!(relay_mode, RelayMode::Disabled) {
+        if !matches!(relay_mode, RelayModeArg::Disabled) {
             local.online().await;
         }
         println!("watch ticket: {}", EndpointTicket::new(local.addr()));
     });
 
-    let topic = iroh_gossip::proto::TopicId::from_bytes(control::control_topic(&root));
+    let topic = TopicId::from_bytes(control::control_topic(&root));
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![root]).await?.split();
 
     let live = (!playback.forward_only).then(|| {
         let live = LiveState::with_low_latency(playback.low_latency);
-        tasks.spawn(web::run_segmenter(live.clone(), distributor.clone()));
-        let server = live.clone();
+        tasks.spawn(web::run_segmenter(
+            Arc::clone(&live),
+            Arc::clone(&distributor),
+        ));
+        let server = Arc::clone(&live);
         tasks.spawn(async move {
             if let Err(err) = web::serve(server, playback.port, playback.no_open).await {
                 warn!("playback server failed: {err:#}");
@@ -490,37 +444,28 @@ async fn watch(
     tasks.spawn(pump_gossip_events(receiver, tx));
 
     // The tree node owns parent selection, healing, and our announcements.
-    let node = tree::TreeNode::new(
-        endpoint.clone(),
+    let node = TreeNode::new(
+        endpoint,
         sender,
         distributor,
         root,
-        ticket.endpoint_addr().clone(),
-        parent_ticket.map(|t| t.endpoint_addr().clone()),
+        ticket.into(),
+        parent_ticket.map(Into::into),
         live,
     )
     .with_paths(paths);
     tasks.spawn(node.run(rx));
 
-    tokio::signal::ctrl_c().await?;
-    info!("shutting down");
-    router
-        .shutdown()
-        .await
-        .context("shut down protocol router")?;
-    tasks.shutdown().await;
-    Ok(())
+    run_until_shutdown(router, tasks).await
 }
 
 /// Forwards decoded topology messages to the tree node.
-async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<tree::TreeEvent>) {
-    use n0_future::StreamExt as _;
-
+async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<TreeEvent>) {
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
                 Ok(decoded) => {
-                    if tx.send(tree::TreeEvent::Message(decoded)).await.is_err() {
+                    if tx.send(TreeEvent::Message(decoded)).await.is_err() {
                         return;
                     }
                 }
@@ -531,7 +476,7 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<tree:
             },
             Ok(Event::NeighborUp(id)) => {
                 info!(%id, "neighbor up");
-                if tx.send(tree::TreeEvent::NeighborUp).await.is_err() {
+                if tx.send(TreeEvent::NeighborUp).await.is_err() {
                     return;
                 }
             }
@@ -542,12 +487,7 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<tree:
     }
 }
 
-async fn log_gossip_events(
-    mut receiver: GossipReceiver,
-    dashboard: Option<Arc<dashboard::Dashboard>>,
-) {
-    use n0_future::StreamExt as _;
-
+async fn log_gossip_events(mut receiver: GossipReceiver, dashboard: Option<Arc<Dashboard>>) {
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
@@ -571,7 +511,7 @@ async fn log_gossip_events(
 }
 
 fn load_or_generate_key(path: &Path) -> Result<SecretKey> {
-    match std::fs::read(path) {
+    match fs::read(path) {
         Ok(bytes) => {
             let bytes: [u8; 32] = bytes
                 .try_into()
@@ -584,13 +524,13 @@ fn load_or_generate_key(path: &Path) -> Result<SecretKey> {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                std::fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)?;
             }
-            std::fs::write(path, key.to_bytes())?;
+            fs::write(path, key.to_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             }
             info!(path = %path.display(), "generated new secret key");
             Ok(key)

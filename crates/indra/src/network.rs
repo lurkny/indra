@@ -1,17 +1,18 @@
 //! Observe the paths iroh already maintains. Sampling happens only during
 //! parent selection, without extra dials, probes, or messages on the wire.
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
-use indra_core::{STREAM_ALPN, tree::PathMeasurements};
 use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, WeakConnectionHandle};
+
+use indra_core::STREAM_ALPN;
+use indra_core::tree::PathMeasurements;
 
 /// Bound the cache even if the watcher stays with its first parent forever.
 const MAX_HANDLES: usize = 512;
 
+/// Shares weak connection handles between the handshake hook and the watcher.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NetworkPaths {
     handles: Arc<Mutex<VecDeque<WeakConnectionHandle>>>,
@@ -20,7 +21,7 @@ pub(crate) struct NetworkPaths {
 impl EndpointHooks for NetworkPaths {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         if matches!(conn.alpn(), STREAM_ALPN | iroh_gossip::ALPN) {
-            let mut handles = self.handles.lock().unwrap();
+            let mut handles = self.handles.lock().expect("connection cache lock poisoned");
             if handles.len() == MAX_HANDLES {
                 handles.pop_front();
             }
@@ -32,22 +33,28 @@ impl EndpointHooks for NetworkPaths {
 }
 
 impl NetworkPaths {
-    pub(crate) fn snapshot(&self) -> PathMeasurements {
+    // Release the cache lock before querying path statistics. New handshakes
+    // can then update the cache while the watcher ranks candidates.
+    fn active_connections(&self) -> Vec<Connection> {
+        let mut handles = self.handles.lock().expect("connection cache lock poisoned");
         let mut active = Vec::new();
-        self.handles.lock().unwrap().retain(|handle| {
-            if let Some(conn) = handle.upgrade()
-                && conn.close_reason().is_none()
-            {
-                active.push(conn);
-                return true;
-            }
-            false
+        handles.retain(|handle| {
+            let Some(conn) = handle
+                .upgrade()
+                .filter(|conn| conn.close_reason().is_none())
+            else {
+                return false;
+            };
+            active.push(conn);
+            true
         });
+        active
+    }
 
-        // Prefer the actual media path. A gossip connection supplies a
-        // useful estimate before the first subscription to a peer.
+    /// Samples each peer's media path, falling back to its gossip connection.
+    pub(crate) fn snapshot(&self) -> PathMeasurements {
         let mut paths = PathMeasurements::default();
-        for conn in active {
+        for conn in self.active_connections() {
             let peer = conn.remote_id();
             if conn.alpn() != STREAM_ALPN && paths.contains(&peer) {
                 continue;
@@ -69,14 +76,20 @@ impl NetworkPaths {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use anyhow::{Context, Result};
-    use iroh::{Endpoint, RelayMode, endpoint::presets};
     use std::time::Duration;
+
+    use anyhow::Result;
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, RelayMode};
+    use tokio::time;
+
+    use super::*;
 
     #[tokio::test]
     async fn observes_active_paths_and_releases_disconnected_peers() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        use anyhow::Context;
+
+        time::timeout(Duration::from_secs(5), async {
             let paths = NetworkPaths::default();
             let watcher = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
@@ -97,7 +110,7 @@ mod tests {
             let upstream = outgoing?;
             let downstream = incoming?;
             while !paths.snapshot().contains(&host.id()) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
             // The monitor must not hold the upstream connection open.
             drop(upstream);
