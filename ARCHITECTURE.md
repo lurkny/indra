@@ -188,6 +188,22 @@ on every subscription, including late joins. Epoch zero in a request means
 The host changes its epoch on restart or codec changes. Forwarders end old
 subscriptions on an epoch change and propagate the new session after reconnecting.
 
+## Typestate and ownership
+
+Rust types control which operations are available during a session. Network
+events and media bytes determine when a transition can happen.
+
+| Component | Transition | Guarantee |
+| --- | --- | --- |
+| Publisher | `Publisher<AwaitingConfig<R>>` to `Publisher<Streaming<R>>` | Only configured video starts the streaming loop. Dropping the publisher ends its session, including on cancellation. |
+| Watcher | `Subscription<Dialing>` to a completed subscription | The result stays paired with its peer and subscription kind. Canceling a wait leaves the dial in progress. |
+| Forwarding | `Upstream` to `PreparedUpstream`, then `Parent<Forwarding>` | Preparation binds the distributor. The watcher stops the old task before starting its replacement. |
+| Annex B | `Prefix` to `Picture` | Only a picture can emit an access unit. |
+| Playback | `VideoConfig` to `ActivePlayback` at the first IDR | Resetting the timeline drops the clocks, sequence numbers and pending samples together. |
+
+The dashboard observes a serializable `Phase`. The splitter and playback
+use enums to hold the current typed state between calls.
+
 ## Parent selection and recovery
 
 A watcher without a parent evaluates new announcements immediately. A rejected

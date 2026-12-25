@@ -41,15 +41,15 @@ fn parse_annexb(data: &[u8]) -> ParsedStream {
     let mut splitter = AuSplitter::new();
     let mut offset = find_start_code(data, 0).map_or(0, |(offset, _)| offset);
     let mut aus = Vec::new();
-    for chunk in data.chunks(64 * 1024) {
-        for frame in splitter.feed(chunk) {
-            aus.push(offset..offset + frame.len());
-            offset += frame.len();
-        }
-    }
-    for frame in splitter.finish() {
+    let mut record = |frame: Bytes| {
         aus.push(offset..offset + frame.len());
         offset += frame.len();
+    };
+    for chunk in data.chunks(64 * 1024) {
+        splitter.feed(chunk).into_iter().for_each(&mut record);
+    }
+    if let Some(frame) = splitter.finish() {
+        record(frame);
     }
     if splitter.overflowed {
         aus.clear();
@@ -109,15 +109,109 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     EbspBitReader::new(nal.get(1..)?).read_ue()
 }
 
+/// A chunk can end in any of these states. Only a picture can emit an AU.
 #[derive(Debug, Default)]
-enum AuPhase {
+enum PendingAu {
     #[default]
     Seeking,
-    Prefix,
+    Prefix(Prefix),
+    Picture(Picture),
+}
+
+#[derive(Debug)]
+struct Prefix {
+    scan_from: usize,
+}
+
+#[derive(Debug)]
+struct Picture {
+    scan_from: usize,
     /// Non-slice NALs after a slice may prefix the next access unit.
-    Slices {
-        tail_start: Option<usize>,
-    },
+    tail_start: Option<usize>,
+}
+
+impl Prefix {
+    fn first_slice(self) -> Picture {
+        Picture {
+            scan_from: self.scan_from,
+            tail_start: None,
+        }
+    }
+}
+
+impl Picture {
+    fn emit(self, buf: &mut BytesMut, boundary: usize) -> Bytes {
+        buf.split_to(self.tail_start.unwrap_or(boundary)).freeze()
+    }
+}
+
+impl PendingAu {
+    fn scan_from(&self) -> usize {
+        match self {
+            Self::Seeking => 0,
+            Self::Prefix(prefix) => prefix.scan_from,
+            Self::Picture(picture) => picture.scan_from,
+        }
+    }
+
+    /// Rebase the cursor whenever we discard leading junk or emit a picture.
+    fn advance(
+        self,
+        buf: &mut BytesMut,
+        offset: usize,
+        len: usize,
+        nal: Nal,
+        emitted: &mut Vec<Bytes>,
+    ) -> Self {
+        let scan_from = offset + len;
+        let prefix = match self {
+            Self::Seeking => {
+                buf.advance(offset);
+                Prefix { scan_from: len }
+            }
+            Self::Prefix(_) => Prefix { scan_from },
+            Self::Picture(picture) if matches!(nal, Nal::Delimiter | Nal::FirstSlice) => {
+                let frame = picture.emit(buf, offset);
+                let scan_from = scan_from - frame.len();
+                emitted.push(frame);
+                Prefix { scan_from }
+            }
+            Self::Picture(mut picture) => {
+                picture.scan_from = scan_from;
+                if matches!(nal, Nal::Continuation) {
+                    picture.tail_start = None;
+                } else {
+                    picture.tail_start.get_or_insert(offset);
+                }
+                return Self::Picture(picture);
+            }
+        };
+        match nal {
+            Nal::FirstSlice | Nal::Continuation => Self::Picture(prefix.first_slice()),
+            Nal::Delimiter | Nal::Other => Self::Prefix(prefix),
+        }
+    }
+}
+
+enum Nal {
+    Delimiter,
+    FirstSlice,
+    Continuation,
+    Other,
+}
+
+impl Nal {
+    /// Wait for the header and, for slices, a complete first_mb_in_slice.
+    fn classify(bytes: &[u8]) -> Option<Self> {
+        Some(match bytes.first()? & 0x1f {
+            NAL_AUD => Self::Delimiter,
+            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => match first_mb_in_slice(bytes)? {
+                0 => Self::FirstSlice,
+                _ => Self::Continuation,
+            },
+            _ => Self::Other,
+        })
+    }
 }
 
 /// Incremental Annex B AU splitter for live streams (e.g. stdin ingest).
@@ -128,11 +222,7 @@ enum AuPhase {
 pub struct AuSplitter {
     /// Unprocessed bytes (current AU in progress + scanning tail).
     buf: BytesMut,
-    phase: AuPhase,
-    /// Resume position for start-code scanning. Advances only past fully
-    /// processed start codes, so codes are never classified twice and split
-    /// codes are re-found when complete.
-    scan_from: usize,
+    pending: PendingAu,
     overflowed: bool,
 }
 
@@ -154,60 +244,26 @@ impl AuSplitter {
         self.buf.extend_from_slice(chunk);
         let mut emitted = Vec::new();
 
-        while let Some((mut sc_off, sc_len)) = find_start_code(&self.buf, self.scan_from) {
-            // Classification needs at least the NAL header byte; slice NALs
-            // need a few more for first_mb_in_slice. Wait for more data.
-            let Some(&header) = self.buf.get(sc_off + sc_len) else {
+        while let Some((offset, len)) = find_start_code(&self.buf, self.pending.scan_from()) {
+            let Some(nal) = Nal::classify(&self.buf[offset + len..]) else {
                 break;
             };
-            let nal_type = header & 0x1f;
-            let starts_new = match nal_type {
-                NAL_AUD => true,
-                NAL_SLICE_IDR | NAL_SLICE_NON_IDR => {
-                    let Some(first_mb) = first_mb_in_slice(&self.buf[sc_off + sc_len..]) else {
-                        break;
-                    };
-                    first_mb == 0
-                }
-                _ => false,
-            };
-
-            // Keep the AU at offset zero. Discard junk before saving any
-            // offsets, and rebase the current start code on every cut.
-            match self.phase {
-                AuPhase::Seeking => {
-                    self.buf.advance(sc_off);
-                    sc_off = 0;
-                    self.phase = AuPhase::Prefix;
-                }
-                AuPhase::Slices { tail_start } if starts_new => {
-                    let cut = tail_start.unwrap_or(sc_off);
-                    emitted.push(self.buf.split_to(cut).freeze());
-                    sc_off -= cut;
-                    self.phase = AuPhase::Prefix;
-                }
-                _ => {}
-            }
-            if matches!(nal_type, NAL_SLICE_IDR | NAL_SLICE_NON_IDR) {
-                self.phase = AuPhase::Slices { tail_start: None };
-            } else if let AuPhase::Slices { tail_start } = &mut self.phase {
-                tail_start.get_or_insert(sc_off);
-            }
-            self.scan_from = sc_off + sc_len;
+            self.pending =
+                mem::take(&mut self.pending).advance(&mut self.buf, offset, len, nal, &mut emitted);
         }
         emitted
     }
 
     /// Flushes the final AU at end of stream, dropping any trailing prefix.
-    pub fn finish(&mut self) -> Vec<Bytes> {
+    pub fn finish(&mut self) -> Option<Bytes> {
         let mut buf = self.buf.split();
-        self.scan_from = 0;
-        let AuPhase::Slices { tail_start } = mem::take(&mut self.phase) else {
-            return Vec::new();
+        let PendingAu::Picture(picture) = mem::take(&mut self.pending) else {
+            return None;
         };
-        buf.truncate(tail_start.unwrap_or(buf.len()));
-        info!(bytes = buf.len(), "flushing final AU at source EOF");
-        vec![buf.freeze()]
+        let end = buf.len();
+        let frame = picture.emit(&mut buf, end);
+        info!(bytes = frame.len(), "flushing final AU at source EOF");
+        Some(frame)
     }
 }
 
@@ -498,15 +554,21 @@ impl FrameSource for AnnexBSource {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod fixtures {
     /// Real x264 SPS from a 320x240 High-profile encode. Contains an
     /// emulation-prevention sequence that must be stripped.
-    const X264_SPS: &[u8] = &[
+    pub(crate) const SPS: &[u8] = &[
         0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
         0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
     ];
+
+    pub(crate) const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::SPS;
+    use super::*;
 
     fn nal(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
         let mut v = vec![0x00, 0x00, 0x00, 0x01, nal_type];
@@ -642,9 +704,21 @@ mod tests {
 
         let mut splitter = AuSplitter::new();
         assert!(splitter.feed(&stream).is_empty());
-        let emitted = splitter.finish();
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(&emitted[0][..], &stream[..]);
+        assert_eq!(splitter.finish().unwrap(), stream);
+    }
+
+    #[test]
+    fn eof_drops_prefixes_and_only_emits_the_picture_once() {
+        let mut splitter = AuSplitter::new();
+        let prefix = nal(NAL_SPS, &[0xaa]);
+        assert!(splitter.feed(&prefix).is_empty());
+        assert!(splitter.finish().is_none());
+
+        let picture = slice(0, true);
+        assert!(splitter.feed(&picture).is_empty());
+        assert!(splitter.feed(&prefix).is_empty());
+        assert_eq!(splitter.finish().unwrap(), picture);
+        assert!(splitter.finish().is_none());
     }
 
     #[test]
@@ -682,7 +756,7 @@ mod tests {
 
     #[test]
     fn sps_dimensions_from_real_x264_sps() {
-        assert_eq!(parse_sps_dimensions(X264_SPS), Some((320, 240)));
+        assert_eq!(parse_sps_dimensions(SPS), Some((320, 240)));
     }
 
     #[test]
@@ -769,7 +843,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("indra-annexb-test-{}.h264", std::process::id()));
         let mut stream = Vec::new();
-        stream.extend(nal(NAL_SPS, &X264_SPS[1..]));
+        stream.extend(nal(NAL_SPS, &SPS[1..]));
         stream.extend(nal(NAL_PPS, &[0x68, 0xeb]));
         stream.extend(slice(0, true));
         stream.extend(slice(0, false));

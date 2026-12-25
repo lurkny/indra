@@ -484,17 +484,8 @@ fn ftyp(name: &[u8; 4], major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SPS: &[u8] = &[
-        0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
-        0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
-    ];
-    const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
-    const ASC: &[u8] = &[0x11, 0x90]; // AAC LC, 48 kHz, stereo
-
-    fn top_level_boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
+pub(crate) mod test_boxes {
+    pub(crate) fn top_level_boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
         let mut out = Vec::new();
         let mut pos = 0;
         while pos + 8 <= data.len() {
@@ -508,12 +499,21 @@ mod tests {
         out
     }
 
-    fn find_box<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    pub(crate) fn find_box<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
         top_level_boxes(data)
             .into_iter()
             .find(|(n, _)| *n == *name)
             .map(|(_, r)| &data[r])
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_boxes::{find_box, top_level_boxes};
+    use super::*;
+    use crate::annexb::fixtures::{PPS, SPS};
+
+    const ASC: &[u8] = &[0x11, 0x90]; // AAC LC, 48 kHz, stereo
 
     fn trak_by_id(moov: &[u8], track_id: u32) -> Option<&[u8]> {
         for (name, range) in top_level_boxes(moov) {

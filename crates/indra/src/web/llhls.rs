@@ -107,13 +107,14 @@ async fn playlist(
 }
 
 fn render(inner: &LiveInner) -> Option<String> {
-    let fps = u64::from(inner.playback.config()?.header.fps);
+    let config = inner.playback.config()?;
+    let fps = u64::from(config.header.fps);
     if inner.segments.is_empty() && inner.parts.is_empty() {
         return None;
     }
     let first = inner.segments.front().map_or(inner.next_segment, |s| s.id);
     let duration = inner.target_duration_secs();
-    let frames = (fps * PART_MS).div_ceil(1000);
+    let frames = config.frames_per_part();
     let nominal = (frames * 1000).div_ceil(fps) as f32 / 1000.0;
     let part_target = inner
         .segments

@@ -26,7 +26,7 @@ use indra_core::control::{self, ControlMessage};
 use indra_core::stream::Subscribe;
 use indra_core::tree::{CandidateTable, ORPHAN_DEPTH};
 
-use crate::data_plane::{Distributor, Upstream, VideoProgress};
+use crate::data_plane::{Distributor, PreparedUpstream, Upstream, VideoProgress};
 use crate::network::NetworkPaths;
 use crate::web::LiveState;
 
@@ -92,12 +92,53 @@ pub async fn broadcast_control(sender: &GossipSender, message: &ControlMessage) 
     }
 }
 
-/// Only a subscribed parent contributes to announcements and topology.
-struct Parent {
+/// Depth is resolved only after rechecking a completed subscription.
+struct Parent<S> {
     id: EndpointId,
     depth: Option<u32>,
-    upstream: JoinHandle<Result<()>>,
+    upstream: S,
+}
+
+struct Forwarding {
+    task: JoinHandle<Result<()>>,
     progress: VideoProgress,
+}
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Parent<Forwarding> {
+    fn stalled(&self) -> bool {
+        self.upstream.progress.stalled()
+    }
+
+    async fn ended(slot: &mut Option<Self>) -> Result<()> {
+        let Some(parent) = slot else {
+            return future::pending().await;
+        };
+        (&mut parent.upstream.task)
+            .await
+            .context("parent task failed")?
+    }
+}
+
+impl Parent<PreparedUpstream> {
+    /// All fallible work must finish before retiring the old publisher.
+    async fn activate(self, previous: Option<Parent<Forwarding>>) -> Parent<Forwarding> {
+        if let Some(mut old) = previous {
+            old.upstream.task.abort();
+            let _ = (&mut old.upstream.task).await;
+        }
+        let (task, progress) = self.upstream.start();
+        Parent {
+            id: self.id,
+            depth: self.depth,
+            upstream: Forwarding { task, progress },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,19 +151,70 @@ enum SubscriptionKind {
     Backup,
 }
 
-/// A dial and subscription may run alongside an existing parent.
-struct PendingParent {
+/// A dial may run alongside the current parent. Its result stays paired
+/// with the original target even when another select branch wins.
+struct Subscription<S> {
     id: EndpointId,
     kind: SubscriptionKind,
+    state: S,
+}
+
+struct Dialing {
     started: time::Instant,
     attempt: JoinHandle<Result<Upstream>>,
 }
 
-// Keep ownership of the handle when another select branch wins.
-async fn wait_for_task<T>(task: Option<&mut JoinHandle<Result<T>>>) -> Result<T> {
-    match task {
-        Some(handle) => handle.await.context("parent task failed")?,
-        None => future::pending().await,
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        self.attempt.abort();
+    }
+}
+
+impl Subscription<Dialing> {
+    fn dial(
+        endpoint: Endpoint,
+        root: EndpointId,
+        target: EndpointAddr,
+        kind: SubscriptionKind,
+    ) -> Self {
+        let id = target.id;
+        let started = time::Instant::now();
+        let attempt = tokio::spawn(async move {
+            let conn = time::timeout(DIAL_TIMEOUT, endpoint.connect(target, STREAM_ALPN))
+                .await
+                .context("parent dial timed out")??;
+            let mut upstream = Upstream::subscribe(conn, Subscribe { root, epoch: 0 }).await?;
+            if kind == SubscriptionKind::Backup {
+                time::timeout(DIAL_TIMEOUT, upstream.confirm_video())
+                    .await
+                    .context("backup sent no video")??;
+            }
+            Ok(upstream)
+        });
+        Self {
+            id,
+            kind,
+            state: Dialing { started, attempt },
+        }
+    }
+
+    async fn complete(slot: &mut Option<Self>) -> Subscription<Result<Upstream>> {
+        let Some(pending) = slot else {
+            return future::pending().await;
+        };
+        // Leave the handle in the slot until the await completes. A cancelled
+        // wait must neither detach the task nor lose the pending subscription.
+        let result = (&mut pending.state.attempt)
+            .await
+            .context("parent task failed")
+            .flatten();
+        let completed = Subscription {
+            id: pending.id,
+            kind: pending.kind,
+            state: result,
+        };
+        *slot = None;
+        completed
     }
 }
 
@@ -139,8 +231,8 @@ pub struct TreeNode {
     pinned: Option<EndpointAddr>,
     /// Host address from the ticket.
     initial_addr: EndpointAddr,
-    parent: Option<Parent>,
-    pending: Option<PendingParent>,
+    parent: Option<Parent<Forwarding>>,
+    pending: Option<Subscription<Dialing>>,
     /// Back off ticket retries without delaying newly discovered alternatives.
     retry_at: time::Instant,
     retry_delay: Duration,
@@ -150,17 +242,6 @@ pub struct TreeNode {
     /// Local playback state initialized by the subscription handshake.
     live: Option<Arc<LiveState>>,
     heartbeat_nonce: HeartbeatNonce,
-}
-
-impl Drop for TreeNode {
-    fn drop(&mut self) {
-        if let Some(pending) = &self.pending {
-            pending.attempt.abort();
-        }
-        if let Some(parent) = &self.parent {
-            parent.upstream.abort();
-        }
-    }
 }
 
 impl TreeNode {
@@ -223,10 +304,10 @@ impl TreeNode {
                 _ = tick.tick() => self.on_tick().await,
                 _ = recovery.tick(), if self.pinned.is_none() => self.check_recovery(),
                 _ = time::sleep_until(self.retry_at), if self.disconnected() => self.retry(),
-                result = wait_for_task(self.pending.as_mut().map(|p| &mut p.attempt)) => {
-                    self.finish_subscription(result).await;
+                completed = Subscription::complete(&mut self.pending) => {
+                    self.finish_subscription(completed).await;
                 }
-                result = wait_for_task(self.parent.as_mut().map(|p| &mut p.upstream)) => {
+                result = Parent::ended(&mut self.parent) => {
                     if let Err(err) = result {
                         warn!("upstream ended with error: {err:#}");
                     }
@@ -241,12 +322,16 @@ impl TreeNode {
     }
 
     fn retry(&mut self) {
-        if self.pinned.is_none() {
-            self.try_select_and_connect(ORPHAN_DEPTH, None);
-        }
+        self.try_alternative();
         if self.pending.is_none() {
             // The root can restart before gossip has discovered it again.
             self.connect_initial();
+        }
+    }
+
+    fn try_alternative(&mut self) {
+        if self.pinned.is_none() {
+            self.try_select_and_connect(ORPHAN_DEPTH, None);
         }
     }
 
@@ -263,54 +348,36 @@ impl TreeNode {
 
     fn start_subscription(&mut self, target: EndpointAddr, kind: SubscriptionKind) {
         debug_assert!(self.pending.is_none());
-        let endpoint = self.endpoint.clone();
-        let subscribe = Subscribe {
-            root: self.root,
-            epoch: 0,
-        };
-        self.pending = Some(PendingParent {
-            id: target.id,
+        self.pending = Some(Subscription::dial(
+            self.endpoint.clone(),
+            self.root,
+            target,
             kind,
-            started: time::Instant::now(),
-            attempt: tokio::spawn(async move {
-                let conn = time::timeout(DIAL_TIMEOUT, endpoint.connect(target, STREAM_ALPN))
-                    .await
-                    .context("parent dial timed out")??;
-                let mut upstream = Upstream::subscribe(conn, subscribe).await?;
-                if kind == SubscriptionKind::Backup {
-                    time::timeout(DIAL_TIMEOUT, upstream.confirm_video())
-                        .await
-                        .context("backup sent no video")??;
-                }
-                Ok(upstream)
-            }),
-        });
+        ));
     }
 
     fn check_recovery(&mut self) {
         if let Some(pending) = &self.pending {
             if pending.kind == SubscriptionKind::Backup
-                && self.parent.as_ref().is_some_and(|p| !p.progress.stalled())
+                && self.parent.as_ref().is_some_and(|p| !p.stalled())
             {
                 // The original path resumed. Release the backup's slot now.
-                pending.attempt.abort();
                 self.pending = None;
                 return;
             }
             // A dead dial or stalled handshake must not monopolize a join.
             // Keep waiting if no other eligible peer is known.
             if self.parent.is_none()
-                && pending.started.elapsed() >= BACKUP_AFTER
-                && !pending.attempt.is_finished()
+                && pending.state.started.elapsed() >= BACKUP_AFTER
+                && !pending.state.attempt.is_finished()
                 && let Some(id) = self.select_candidate(ORPHAN_DEPTH, None)
-                && let Some(old) = self.pending.take()
+                && let Some(old_id) = self.pending.take().map(|pending| pending.id)
             {
-                old.attempt.abort();
-                self.defer_retry(old.id);
+                self.defer_retry(old_id);
                 self.start_subscription(id.into(), SubscriptionKind::Candidate);
             }
         } else if let Some(parent) = &self.parent
-            && parent.progress.stalled()
+            && parent.stalled()
         {
             // A sibling with a working path is also a viable replacement.
             // Keep receiving on the old path throughout the probe.
@@ -326,27 +393,24 @@ impl TreeNode {
         self.table.remove(&id);
     }
 
-    async fn finish_subscription(&mut self, result: Result<Upstream>) {
-        let pending = self.pending.take().expect("a subscription just completed");
-        let id = pending.id;
-        self.install_subscription(pending, result).await;
+    async fn finish_subscription(&mut self, completed: Subscription<Result<Upstream>>) {
+        let id = completed.id;
+        self.install_subscription(completed).await;
         // Includes cases where the route became invalid during the handshake.
         if self.disconnected() {
             self.defer_retry(id);
-            if self.pinned.is_none() {
-                self.try_select_and_connect(ORPHAN_DEPTH, None);
-            }
+            self.try_alternative();
         }
     }
 
     /// Returns our new depth if the peer is still eligible after the handshake.
     /// The candidate already counts our reservation in its capacity.
-    fn depth_via_candidate(&self, pending: &PendingParent) -> Option<u32> {
-        let candidate = self.table.get(&pending.id)?;
+    fn depth_via_candidate(&self, id: EndpointId, kind: SubscriptionKind) -> Option<u32> {
+        let candidate = self.table.get(&id)?;
         let depth = candidate.depth.checked_add(1)?;
         let keep_parent = self.parent.as_ref().is_some_and(|parent| {
-            if pending.kind == SubscriptionKind::Backup {
-                !parent.progress.stalled() || parent.depth.is_some_and(|d| candidate.depth > d)
+            if kind == SubscriptionKind::Backup {
+                !parent.stalled() || parent.depth.is_some_and(|d| candidate.depth > d)
             } else {
                 parent.depth.is_some_and(|current| {
                     !self.paths.snapshot().prefers(parent.id, current, candidate)
@@ -354,7 +418,7 @@ impl TreeNode {
             }
         });
         if keep_parent
-            || self.distributor.child_ids().contains(&pending.id)
+            || self.distributor.child_ids().contains(&id)
             || self.table.creates_cycle(candidate, &self.self_id)
         {
             return None;
@@ -362,45 +426,37 @@ impl TreeNode {
         Some(depth)
     }
 
-    async fn install_subscription(&mut self, pending: PendingParent, result: Result<Upstream>) {
-        let id = pending.id;
-        let upstream = match result {
+    async fn install_subscription(&mut self, completed: Subscription<Result<Upstream>>) {
+        let Subscription { id, kind, state } = completed;
+        let upstream = match state {
             Ok(upstream) => upstream,
             Err(err) => return self.on_rejected(id, err),
         };
-        let depth = match pending.kind {
+        let depth = match kind {
             // A pinned parent's depth may be unknown until its first announcement.
             SubscriptionKind::Ticket if self.pinned.is_some() => {
                 self.table.get(&id).and_then(|c| c.depth.checked_add(1))
             }
             SubscriptionKind::Ticket => Some(1),
             SubscriptionKind::Candidate | SubscriptionKind::Backup => {
-                let Some(depth) = self.depth_via_candidate(&pending) else {
+                let Some(depth) = self.depth_via_candidate(id, kind) else {
                     return;
                 };
                 Some(depth)
             }
         };
-        if let Err(err) = upstream.prepare(&self.distributor, self.live.as_deref()) {
-            self.on_rejected(id, err);
-            return;
-        }
-
-        // All fallible setup is complete. Stop the previous publisher before
-        // making the new session visible to the distributor.
-        if let Some(old) = self.parent.take() {
-            old.upstream.abort();
-            let _ = old.upstream.await;
-        }
-        let (upstream, progress) = upstream.start(Arc::clone(&self.distributor));
-        self.parent = Some(Parent {
+        let upstream = match upstream.prepare(Arc::clone(&self.distributor), self.live.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(err) => return self.on_rejected(id, err),
+        };
+        let ready = Parent {
             id,
             depth,
             upstream,
-            progress,
-        });
+        };
+        self.parent = Some(ready.activate(self.parent.take()).await);
         self.retry_delay = MIN_RETRY;
-        if pending.kind == SubscriptionKind::Ticket {
+        if kind == SubscriptionKind::Ticket {
             info!(parent = %id, pinned = self.pinned.is_some(), "connected to initial parent");
         } else {
             info!(parent = %id, ?depth, "re-parented");
@@ -475,7 +531,7 @@ impl TreeNode {
             &paths,
         )?;
         if let Some(parent) = &self.parent
-            && !parent.progress.stalled()
+            && !parent.stalled()
             && let Some(depth) = parent.depth
             && !paths.prefers(parent.id, depth, self.table.get(&id)?)
         {
@@ -487,7 +543,7 @@ impl TreeNode {
     fn try_select_and_connect(&mut self, max_depth: u32, preferred: Option<EndpointId>) {
         if let Some(id) = self.select_candidate(max_depth, preferred) {
             info!(parent = %id, "selected parent candidate");
-            let kind = if self.parent.as_ref().is_some_and(|p| p.progress.stalled()) {
+            let kind = if self.parent.as_ref().is_some_and(Parent::stalled) {
                 SubscriptionKind::Backup
             } else {
                 SubscriptionKind::Candidate
@@ -532,12 +588,8 @@ impl TreeNode {
                         parent.depth = Some(new_depth);
                     }
                 }
-                if depth < ORPHAN_DEPTH
-                    && capacity > 0
-                    && self.disconnected()
-                    && self.pinned.is_none()
-                {
-                    self.try_select_and_connect(ORPHAN_DEPTH, None);
+                if depth < ORPHAN_DEPTH && capacity > 0 && self.disconnected() {
+                    self.try_alternative();
                 } else if new_orphan
                     && self.available_slots() > 0
                     && self
@@ -564,8 +616,7 @@ impl TreeNode {
         // Do not direct new viewers to a peer that is waiting for media.
         match &self.parent {
             Some(parent)
-                if parent.depth.is_some_and(|depth| depth < ORPHAN_DEPTH)
-                    && !parent.progress.stalled() =>
+                if parent.depth.is_some_and(|depth| depth < ORPHAN_DEPTH) && !parent.stalled() =>
             {
                 self.distributor.available()
             }
@@ -657,8 +708,8 @@ mod tests {
     }
 
     async fn complete(node: &mut TreeNode) {
-        let result = wait_for_task(node.pending.as_mut().map(|p| &mut p.attempt)).await;
-        node.finish_subscription(result).await;
+        let completed = Subscription::complete(&mut node.pending).await;
+        node.finish_subscription(completed).await;
     }
 
     fn assert_parent(node: &mut TreeNode, expected: Option<EndpointId>, hops: u32) {
@@ -694,6 +745,30 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_wait_preserves_the_pending_subscription() {
+        let id = SecretKey::generate().public();
+        let mut pending = Some(Subscription {
+            id,
+            kind: SubscriptionKind::Backup,
+            state: Dialing {
+                started: time::Instant::now(),
+                attempt: tokio::spawn(future::pending()),
+            },
+        });
+        assert!(
+            time::timeout(MIN_RETRY, Subscription::complete(&mut pending))
+                .await
+                .is_err()
+        );
+        pending.as_ref().unwrap().state.attempt.abort();
+        let completed = Subscription::complete(&mut pending).await;
+        assert!(pending.is_none());
+        assert_eq!(completed.id, id);
+        assert_eq!(completed.kind, SubscriptionKind::Backup);
+        assert!(completed.state.is_err());
+    }
+
     #[tokio::test]
     async fn announcements_and_rejections_drive_selection_without_a_tick() -> Result<()> {
         let root = SecretKey::generate().public();
@@ -705,10 +780,10 @@ mod tests {
         node.handle_control(announce(first, root, 1)).await;
         node.handle_control(announce(second, root, 2)).await;
         assert_eq!(node.pending.as_ref().unwrap().id, first);
-        node.pending.as_ref().unwrap().attempt.abort();
+        node.pending.as_ref().unwrap().state.attempt.abort();
         complete(&mut node).await;
         assert_eq!(node.pending.as_ref().unwrap().id, second);
-        node.pending.as_ref().unwrap().attempt.abort();
+        node.pending.as_ref().unwrap().state.attempt.abort();
         complete(&mut node).await;
         assert!(node.disconnected());
 
@@ -731,7 +806,7 @@ mod tests {
         for _ in 0..6 {
             node.retry();
             assert_eq!(node.pending.as_ref().unwrap().id, pinned);
-            node.pending.as_ref().unwrap().attempt.abort();
+            node.pending.as_ref().unwrap().state.attempt.abort();
             complete(&mut node).await;
             assert!(node.disconnected());
             assert_eq!(node.retry_at - time::Instant::now(), expected);
@@ -745,11 +820,13 @@ mod tests {
     async fn stalled_join_rotates_only_when_an_alternative_exists() -> Result<()> {
         let root = SecretKey::generate().public();
         let mut node = disconnected_node(root).await?;
-        node.pending = Some(PendingParent {
+        node.pending = Some(Subscription {
             id: root,
             kind: SubscriptionKind::Ticket,
-            started: time::Instant::now() - BACKUP_AFTER,
-            attempt: tokio::spawn(future::pending()),
+            state: Dialing {
+                started: time::Instant::now() - BACKUP_AFTER,
+                attempt: tokio::spawn(future::pending()),
+            },
         });
         node.check_recovery();
         assert_eq!(node.pending.as_ref().unwrap().id, root);

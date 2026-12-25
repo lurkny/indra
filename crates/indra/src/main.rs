@@ -467,16 +467,12 @@ async fn run_watcher(options: WatchOptions) -> Result<()> {
     run_until_shutdown(router, tasks).await
 }
 
-/// Forwards decoded topology messages to the tree node.
-async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<TreeEvent>) {
+/// Hosts and watchers decode and report gossip errors identically.
+async fn next_gossip_event(receiver: &mut GossipReceiver) -> Option<(EndpointId, TreeEvent)> {
     while let Some(event) = receiver.next().await {
         match event {
             Ok(Event::Received(message)) => match control::decode(&message.content) {
-                Ok(decoded) => {
-                    if tx.send(TreeEvent::Message(decoded)).await.is_err() {
-                        return;
-                    }
-                }
+                Ok(decoded) => return Some((message.delivered_from, TreeEvent::Message(decoded))),
                 Err(err) => warn!(
                     from = %message.delivered_from,
                     "failed to decode control message: {err}"
@@ -484,36 +480,31 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<TreeE
             },
             Ok(Event::NeighborUp(id)) => {
                 info!(%id, "neighbor up");
-                if tx.send(TreeEvent::NeighborUp).await.is_err() {
-                    return;
-                }
+                return Some((id, TreeEvent::NeighborUp));
             }
             Ok(Event::NeighborDown(id)) => info!(%id, "neighbor down"),
             Ok(Event::Lagged) => warn!("gossip event stream lagged, messages dropped"),
             Err(err) => warn!("gossip error: {err}"),
         }
     }
+    None
+}
+
+async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<TreeEvent>) {
+    while let Some((_, event)) = next_gossip_event(&mut receiver).await {
+        if tx.send(event).await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn log_gossip_events(mut receiver: GossipReceiver, dashboard: Option<Arc<Dashboard>>) {
-    while let Some(event) = receiver.next().await {
-        match event {
-            Ok(Event::Received(message)) => match control::decode(&message.content) {
-                Ok(decoded) => {
-                    if let Some(dashboard) = &dashboard {
-                        dashboard.observe(&decoded);
-                    }
-                    info!(from = %message.delivered_from, ?decoded, "control message");
-                }
-                Err(err) => warn!(
-                    from = %message.delivered_from,
-                    "failed to decode control message: {err}"
-                ),
-            },
-            Ok(Event::NeighborUp(id)) => info!(%id, "neighbor up"),
-            Ok(Event::NeighborDown(id)) => info!(%id, "neighbor down"),
-            Ok(Event::Lagged) => warn!("gossip event stream lagged, messages dropped"),
-            Err(err) => warn!("gossip error: {err}"),
+    while let Some((from, event)) = next_gossip_event(&mut receiver).await {
+        if let TreeEvent::Message(decoded) = event {
+            if let Some(dashboard) = &dashboard {
+                dashboard.observe(&decoded);
+            }
+            info!(%from, ?decoded, "control message");
         }
     }
 }

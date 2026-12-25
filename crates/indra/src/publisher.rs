@@ -117,25 +117,6 @@ impl Listener {
 }
 
 impl Request {
-    async fn serve(
-        self,
-        distributor: &Distributor,
-        fps: u32,
-        state: &watch::Sender<Phase>,
-    ) -> Result<()> {
-        match self {
-            Self::Tcp(stream) => receive(stream, distributor, fps, state).await,
-            Self::Srt(request) => {
-                transition(state, Phase::Negotiating);
-                let socket = time::timeout(VIDEO_TIMEOUT, request.accept(None))
-                    .await
-                    .context("SRT handshake timed out")??;
-                let stream = StreamReader::new(socket.map(|packet| packet.map(|(_, bytes)| bytes)));
-                receive(stream, distributor, fps, state).await
-            }
-        }
-    }
-
     async fn reject(self) {
         if let Self::Srt(request) = self
             && let Err(err) = request
@@ -158,10 +139,128 @@ pub enum Phase {
     Interrupted,
 }
 
-fn transition(state: &watch::Sender<Phase>, next: Phase) {
-    if *state.borrow() != next {
+/// The slot lives through negotiation, configuration and streaming. Dropping
+/// any of those states releases the session, including on cancellation.
+struct Slot<'a> {
+    distributor: &'a Distributor,
+    phases: &'a watch::Sender<Phase>,
+    fps: u32,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.distributor.end_session();
+        self.report(Phase::Interrupted);
+    }
+}
+
+impl Slot<'_> {
+    fn report(&self, next: Phase) {
         info!(?next, "publisher state changed");
-        state.send_replace(next);
+        self.phases.send_replace(next);
+    }
+
+    async fn serve(self, request: Request) -> Result<()> {
+        match request {
+            Request::Tcp(stream) => self.receive(stream).await,
+            Request::Srt(request) => {
+                Publisher {
+                    slot: self,
+                    state: request,
+                }
+                .negotiate()
+                .await
+            }
+        }
+    }
+
+    async fn receive(self, stream: impl AsyncRead + Unpin) -> Result<()> {
+        let input = Input {
+            stream,
+            ingest: Ingest::new(Format::TransportStream, self.fps),
+            chunk: vec![0; 64 * 1024],
+        };
+        let publisher = Publisher {
+            slot: self,
+            state: AwaitingConfig(input),
+        };
+        if let Some(streaming) = publisher.configure().await? {
+            streaming.run().await?;
+        }
+        Ok(())
+    }
+}
+
+struct Publisher<'a, S> {
+    slot: Slot<'a>,
+    state: S,
+}
+
+impl Publisher<'_, ConnectionRequest> {
+    async fn negotiate(self) -> Result<()> {
+        self.slot.report(Phase::Negotiating);
+        let socket = time::timeout(VIDEO_TIMEOUT, self.state.accept(None))
+            .await
+            .context("SRT handshake timed out")??;
+        let stream = StreamReader::new(socket.map(|packet| packet.map(|(_, bytes)| bytes)));
+        self.slot.receive(stream).await
+    }
+}
+
+struct Input<R> {
+    stream: R,
+    ingest: Ingest,
+    chunk: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> Input<R> {
+    /// Return false at EOF. Junk, partial packets and audio alone cannot
+    /// extend the deadline for the next configured video frame.
+    async fn next_video(&mut self, distributor: &Distributor) -> Result<bool> {
+        let deadline = Instant::now() + VIDEO_TIMEOUT;
+        loop {
+            let n = time::timeout_at(deadline, self.stream.read(&mut self.chunk))
+                .await
+                .with_context(video_timeout_message)??;
+            if n == 0 {
+                return Ok(false);
+            }
+            let previous = self.ingest.video_frames();
+            self.ingest.feed(&self.chunk[..n], distributor)?;
+            if self.ingest.video_frames() != previous && distributor.epoch().is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(video_timeout_message());
+            }
+        }
+    }
+}
+
+struct AwaitingConfig<R>(Input<R>);
+struct Streaming<R>(Input<R>);
+
+impl<'a, R: AsyncRead + Unpin> Publisher<'a, AwaitingConfig<R>> {
+    async fn configure(self) -> Result<Option<Publisher<'a, Streaming<R>>>> {
+        self.slot.report(Phase::AwaitingConfig);
+        let AwaitingConfig(mut input) = self.state;
+        if !input.next_video(self.slot.distributor).await? {
+            input.ingest.finish(self.slot.distributor)?;
+            return Ok(None);
+        }
+        Ok(Some(Publisher {
+            slot: self.slot,
+            state: Streaming(input),
+        }))
+    }
+}
+
+impl<R: AsyncRead + Unpin> Publisher<'_, Streaming<R>> {
+    async fn run(self) -> Result<()> {
+        self.slot.report(Phase::Streaming);
+        let Streaming(mut input) = self.state;
+        while input.next_video(self.slot.distributor).await? {}
+        input.ingest.finish(self.slot.distributor)
     }
 }
 
@@ -176,7 +275,12 @@ pub async fn run(
     loop {
         let (request, addr) = listener.accept().await?;
         info!(%addr, "publisher connected");
-        let active = request.serve(&distributor, fps, &state);
+        let active = Slot {
+            distributor: &distributor,
+            phases: &state,
+            fps,
+        }
+        .serve(request);
         tokio::pin!(active);
         let result = loop {
             tokio::select! {
@@ -189,39 +293,8 @@ pub async fn run(
                 }
             }
         };
-        distributor.end_session();
-        transition(&state, Phase::Interrupted);
         if let Err(err) = result {
             warn!(%addr, "publisher disconnected: {err:#}");
-        }
-    }
-}
-
-async fn receive(
-    mut stream: impl AsyncRead + Unpin,
-    distributor: &Distributor,
-    fps: u32,
-    state: &watch::Sender<Phase>,
-) -> Result<()> {
-    transition(state, Phase::AwaitingConfig);
-    let mut ingest = Ingest::new(Format::TransportStream, fps);
-    let mut chunk = vec![0; 64 * 1024];
-    let mut deadline = Instant::now() + VIDEO_TIMEOUT;
-    loop {
-        let n = time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .with_context(video_timeout_message)??;
-        if n == 0 {
-            return ingest.finish(distributor);
-        }
-        let previous = ingest.video_frames();
-        ingest.feed(&chunk[..n], distributor)?;
-        // Junk, partial packets and audio alone cannot hold the slot forever.
-        if ingest.video_frames() != previous && distributor.epoch().is_some() {
-            transition(state, Phase::Streaming);
-            deadline = Instant::now() + VIDEO_TIMEOUT;
-        } else if Instant::now() >= deadline {
-            anyhow::bail!(video_timeout_message());
         }
     }
 }
@@ -267,6 +340,42 @@ mod tests {
         );
     }
 
+    fn assert_video_epoch(
+        frames: &mut tokio::sync::broadcast::Receiver<(u64, bytes::Bytes)>,
+        previous: u64,
+    ) -> Result<u64> {
+        let (epoch, first) = frames.try_recv()?;
+        assert!(epoch > previous);
+        assert_eq!(Frame::decode(first)?.seq, 0);
+        for seq in 1..3 {
+            let (current, wire) = frames.try_recv()?;
+            assert_eq!(current, epoch);
+            assert_eq!(Frame::decode(wire)?.seq, seq);
+        }
+        Ok(epoch)
+    }
+
+    #[tokio::test]
+    async fn eof_flushes_the_last_packet_and_releases_the_slot_for_restart() -> Result<()> {
+        let distributor = Distributor::new(SecretKey::generate().public(), 1);
+        let mut frames = distributor.subscribe();
+        let state = watch::Sender::new(Phase::Waiting);
+        let input = crate::ts::tests::video_ts();
+        let mut previous = 0;
+        for _ in 0..2 {
+            let slot = Slot {
+                distributor: &distributor,
+                phases: &state,
+                fps: 30,
+            };
+            slot.receive(input.as_slice()).await?;
+            assert_eq!(*state.borrow(), Phase::Interrupted);
+            assert!(distributor.epoch().is_none());
+            previous = assert_video_epoch(&mut frames, previous)?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn tcp_flushes_fragmented_ts_and_restarts_identical_codecs_in_a_new_epoch() -> Result<()>
     {
@@ -279,7 +388,7 @@ mod tests {
         let (state, mut phases) = watch::channel(Phase::Waiting);
         let driver = tokio::spawn(run(listener, Arc::clone(&distributor), 30, state));
         time::timeout(Duration::from_secs(5), async {
-            let mut last_epoch = 0;
+            let mut previous = 0;
             for _ in 0..2 {
                 let mut publisher = TcpStream::connect(addr).await?;
                 phases.wait_for(|p| *p == Phase::AwaitingConfig).await?;
@@ -291,15 +400,7 @@ mod tests {
                 publisher.shutdown().await?;
                 phases.wait_for(|p| *p == Phase::Interrupted).await?;
                 assert!(distributor.epoch().is_none());
-                for seq in 0..3 {
-                    let (epoch, wire) = frames.try_recv()?;
-                    if seq == 0 {
-                        assert!(epoch > last_epoch);
-                        last_epoch = epoch;
-                    }
-                    assert_eq!(epoch, last_epoch);
-                    assert_eq!(Frame::decode(wire)?.seq, seq);
-                }
+                previous = assert_video_epoch(&mut frames, previous)?;
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -332,14 +433,7 @@ mod tests {
                     .await?;
                 sender.close().await?;
                 phases.wait_for(|p| *p == Phase::Interrupted).await?;
-                for seq in 0..3 {
-                    let (epoch, wire) = frames.try_recv()?;
-                    if seq == 0 {
-                        assert!(epoch > previous);
-                        previous = epoch;
-                    }
-                    assert_eq!(Frame::decode(wire)?.seq, seq);
-                }
+                previous = assert_video_epoch(&mut frames, previous)?;
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -349,11 +443,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn configured_video_starts_streaming_and_cancellation_ends_the_epoch() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let distributor = Distributor::new(SecretKey::generate().public(), 1);
+        let (state, mut phases) = watch::channel(Phase::Waiting);
+        let slot = Slot {
+            distributor: &distributor,
+            phases: &state,
+            fps: 30,
+        };
+        let (stream, mut writer) = tokio::io::duplex(4096);
+        let mut receive = Box::pin(slot.receive(stream));
+        let publisher = async {
+            phases
+                .wait_for(|phase| *phase == Phase::AwaitingConfig)
+                .await?;
+            assert!(distributor.epoch().is_none());
+            writer
+                .write_all(&crate::ts::tests::video_ts_with_next_pes())
+                .await?;
+            phases.wait_for(|phase| *phase == Phase::Streaming).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = &mut receive => panic!("disconnected early: {result:?}"),
+            result = publisher => result?,
+        }
+        assert!(distributor.epoch().is_some());
+        drop(receive);
+        assert!(distributor.epoch().is_none());
+        assert_eq!(*state.borrow(), Phase::Interrupted);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silent_publisher_releases_the_slot() {
         let (stream, _writer) = tokio::io::duplex(128);
         let distributor = Distributor::new(SecretKey::generate().public(), 1);
         let state = watch::Sender::new(Phase::Waiting);
-        let err = receive(stream, &distributor, 30, &state).await.unwrap_err();
+        let slot = Slot {
+            distributor: &distributor,
+            phases: &state,
+            fps: 30,
+        };
+        let err = slot.receive(stream).await.unwrap_err();
+        assert_eq!(*state.borrow(), Phase::Interrupted);
         assert!(err.to_string().contains("no configured H.264"));
         assert!(distributor.epoch().is_none());
     }

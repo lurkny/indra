@@ -92,6 +92,21 @@ impl VideoConfig {
         })
     }
 
+    fn frames_per_part(&self) -> u64 {
+        (u64::from(self.header.fps) * PART_MS).div_ceil(1000)
+    }
+
+    fn start_at_keyframe(self, origin_ms: u64) -> ActivePlayback {
+        ActivePlayback {
+            config: self,
+            origin_ms,
+            segment: SegmentProgress::default(),
+            pending: PendingPart::default(),
+            audio_next_dts: 0,
+            last_seq: [None; 2],
+        }
+    }
+
     fn content_type(&self) -> String {
         let sps = &self.header.sps;
         let audio = if self.header.audio.is_some() {
@@ -106,42 +121,143 @@ impl VideoConfig {
     }
 }
 
+/// The session can change while the segmenter is outside the playback lock.
+/// Only the active state owns a clock or accepts samples.
 #[derive(Default)]
 enum Playback {
     #[default]
     Unconfigured,
     Synthetic,
     WaitingForKeyframe(VideoConfig),
-    Active {
-        config: VideoConfig,
-        origin_ms: u64,
-    },
+    Active(ActivePlayback),
 }
 
 impl Playback {
     fn config(&self) -> Option<&VideoConfig> {
         match self {
-            Self::WaitingForKeyframe(config) | Self::Active { config, .. } => Some(config),
+            Self::WaitingForKeyframe(config) => Some(config),
+            Self::Active(active) => Some(&active.config),
             Self::Unconfigured | Self::Synthetic => None,
         }
     }
 
-    fn video_dts(&self, timestamp_ms: u64) -> Option<u64> {
-        let Self::Active { origin_ms, .. } = self else {
-            return None;
-        };
-        let elapsed = timestamp_ms.saturating_sub(*origin_ms);
-        Some(elapsed.saturating_mul(VIDEO_TICKS_PER_MS))
-    }
-
-    fn start_at_keyframe(&mut self, ts_ms: u64) {
+    fn on_keyframe(&mut self, ts_ms: u64) {
         *self = match mem::take(self) {
-            Self::WaitingForKeyframe(config) => Self::Active {
-                config,
-                origin_ms: ts_ms,
-            },
+            Self::WaitingForKeyframe(config) => Self::Active(config.start_at_keyframe(ts_ms)),
             other => other,
         };
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActivePlayback> {
+        match self {
+            Self::Active(active) => Some(active),
+            _ => None,
+        }
+    }
+}
+
+struct ActivePlayback {
+    config: VideoConfig,
+    origin_ms: u64,
+    segment: SegmentProgress,
+    pending: PendingPart,
+    /// Next audio DTS in native sample-rate ticks (1024 per AAC frame).
+    audio_next_dts: u64,
+    last_seq: [Option<u64>; 2],
+}
+
+/// Bounds cover the whole segment, including already published parts.
+#[derive(Default)]
+struct SegmentProgress {
+    start: u64,
+    bytes: usize,
+    video_count: u64,
+    audio_count: u64,
+}
+
+enum SampleAction {
+    Accept(u64),
+    Ignore,
+    Reset,
+}
+
+impl ActivePlayback {
+    fn video_dts(&self, timestamp_ms: u64) -> u64 {
+        timestamp_ms
+            .saturating_sub(self.origin_ms)
+            .saturating_mul(VIDEO_TICKS_PER_MS)
+    }
+
+    fn check_sample(&self, stream: Stream, seq: u64, len: usize, ts_ms: u64) -> SampleAction {
+        let last = self.last_seq[stream as usize];
+        if last.is_some_and(|last| seq <= last) {
+            return SampleAction::Ignore;
+        }
+        let (dts, invalid_clock, at_limit) = match stream {
+            Stream::Video => {
+                let dts = self.video_dts(ts_ms);
+                let previous = self.pending.last_video_dts;
+                let fps = u64::from(self.config.header.fps);
+                (
+                    dts,
+                    dts <= previous || dts - previous > MAX_PENDING_SECONDS * u64::from(TIMESCALE),
+                    self.segment.video_count >= fps * MAX_PENDING_SECONDS,
+                )
+            }
+            Stream::Audio => {
+                let (Some(audio), Some(elapsed)) =
+                    (&self.config.header.audio, ts_ms.checked_sub(self.origin_ms))
+                else {
+                    return SampleAction::Ignore;
+                };
+                let rate = u64::from(audio.sample_rate);
+                let source_dts = elapsed.saturating_mul(rate) / 1000;
+                (
+                    if last.is_some() {
+                        self.audio_next_dts
+                    } else {
+                        source_dts
+                    },
+                    last.is_some() && source_dts.abs_diff(self.audio_next_dts) > rate / 10,
+                    self.segment.audio_count
+                        >= rate * MAX_PENDING_SECONDS / u64::from(AAC_FRAME_TICKS),
+                )
+            }
+        };
+        let gap = last.is_some_and(|last| last.checked_add(1) != Some(seq));
+        let too_large = at_limit || self.segment.bytes.saturating_add(len) > MAX_PENDING_BYTES;
+        if gap || invalid_clock || too_large {
+            warn!(
+                ?stream,
+                gap, invalid_clock, too_large, "resetting playback at next keyframe"
+            );
+            SampleAction::Reset
+        } else {
+            SampleAction::Accept(dts)
+        }
+    }
+
+    fn append_video(&mut self, avcc: Bytes, seq: u64, is_idr: bool, dts: u64) {
+        if self.pending.video.is_empty() {
+            self.pending.independent = is_idr;
+            self.pending.video_start = dts;
+        }
+        self.pending.last_video_dts = dts;
+        self.segment.video_count += 1;
+        self.last_seq[Stream::Video as usize] = Some(seq);
+        self.segment.bytes += avcc.len();
+        self.pending.video.push((0, avcc));
+    }
+
+    fn append_audio(&mut self, sample: Bytes, seq: u64, dts: u64) {
+        if self.pending.audio.is_empty() {
+            self.pending.audio_start = dts;
+        }
+        self.audio_next_dts = dts + u64::from(AAC_FRAME_TICKS);
+        self.last_seq[Stream::Audio as usize] = Some(seq);
+        self.segment.audio_count += 1;
+        self.segment.bytes += sample.len();
+        self.pending.audio.push((AAC_FRAME_TICKS, sample));
     }
 }
 
@@ -150,19 +266,9 @@ struct LiveInner {
     epoch: u64,
     discontinuities: u64,
     playback: Playback,
-    /// Bounds cover the whole segment, including any published parts.
-    pending_bytes: usize,
-    video_count: u64,
-    audio_count: u64,
-    segment_start: Option<u64>,
-    pending: PendingPart,
     next_fragment: u32,
     parts: Vec<Part>,
     live: Option<broadcast::Sender<Bytes>>,
-    /// Next audio DTS in native sample-rate ticks (1024 per AAC frame).
-    audio_next_dts: u64,
-    /// Last seq per stream (wire format v2: seq is per stream).
-    last_seq: [Option<u64>; 2],
     next_segment: u32,
     segments: VecDeque<Segment>,
 }
@@ -239,37 +345,31 @@ impl LiveState {
         if inner.epoch != epoch {
             return;
         }
-        let Some(fps) = inner.playback.config().map(|c| u64::from(c.header.fps)) else {
-            return;
+        let dts = match &inner.playback {
+            Playback::Active(active) => {
+                match active.check_sample(Stream::Video, seq, avcc.len(), ts_ms) {
+                    SampleAction::Ignore => return,
+                    SampleAction::Reset => {
+                        inner.reset_timeline();
+                        self.updated.send_replace(());
+                        0
+                    }
+                    SampleAction::Accept(dts) => dts,
+                }
+            }
+            Playback::WaitingForKeyframe(_) => 0,
+            Playback::Unconfigured | Playback::Synthetic => return,
         };
-        if inner.last_seq[0].is_some_and(|last| seq <= last) {
-            return;
-        }
-        let gap = inner.last_seq[0].is_some_and(|last| last.checked_add(1) != Some(seq));
-        let invalid_clock = inner.playback.video_dts(ts_ms).is_some_and(|dts| {
-            let last = inner.pending.last_video_dts;
-            dts <= last || dts - last > MAX_PENDING_SECONDS * u64::from(TIMESCALE)
-        });
-        let too_large = inner.pending_bytes.saturating_add(avcc.len()) > MAX_PENDING_BYTES
-            || inner.video_count >= fps * MAX_PENDING_SECONDS;
-        if gap || invalid_clock || too_large {
-            warn!(
-                gap,
-                invalid_clock, too_large, "resetting playback at next keyframe"
-            );
-            inner.reset_timeline();
-            self.updated.send_replace(());
-        }
         if is_idr {
-            inner.playback.start_at_keyframe(ts_ms);
+            inner.playback.on_keyframe(ts_ms);
         }
-        let Some(dts) = inner.playback.video_dts(ts_ms) else {
+        let Some(mut active) = inner.playback.active_mut() else {
             return;
         };
-        let segment_start = *inner.segment_start.get_or_insert(dts);
+        let segment_start = active.segment.start;
         let end_segment = is_idr && dts - segment_start >= u64::from(TIMESCALE);
-        let frames_per_part = (fps * PART_MS).div_ceil(1000);
-        let pending = &mut inner.pending;
+        let frames_per_part = active.config.frames_per_part();
+        let pending = &mut active.pending;
         // The next timestamp fixes the previous sample's exact duration.
         if let Some((duration, _)) = pending.video.last_mut() {
             *duration = (dts - pending.last_video_dts) as u32;
@@ -281,35 +381,22 @@ impl LiveState {
         if end_segment || self.low_latency && end_part {
             // Only the segmenter submits samples. Let HTTP clients read the
             // previous parts while the writer builds this one outside the lock.
+            let mut pending = mem::take(pending);
             let discontinuity = inner.discontinuities;
             let sequence = inner.next_fragment;
-            let mut pending = mem::take(&mut inner.pending);
             drop(inner);
             let part = pending.mux(sequence, dts);
             inner = self.lock();
             if inner.epoch != epoch || inner.discontinuities != discontinuity {
                 return;
             }
-            inner.pending = pending;
-            inner.next_fragment = inner.next_fragment.wrapping_add(1);
-            if let Some(sender) = &inner.live {
-                let _ = sender.send(part.bytes.clone());
-            }
-            inner.parts.push(part);
-            if end_segment {
-                inner.finish_segment(dts, segment_start);
-            }
+            let Some(current) = inner.publish_part(part, pending, dts, end_segment) else {
+                return;
+            };
+            active = current;
             self.updated.send_replace(());
         }
-        if inner.pending.video.is_empty() {
-            inner.pending.independent = is_idr;
-            inner.pending.video_start = dts;
-        }
-        inner.pending.last_video_dts = dts;
-        inner.video_count += 1;
-        inner.last_seq[0] = Some(seq);
-        inner.pending_bytes += avcc.len();
-        inner.pending.video.push((0, avcc));
+        active.append_video(avcc, seq, is_idr, dts);
     }
 
     fn push_audio(&self, sample: Bytes, seq: u64, ts_ms: u64, epoch: u64) {
@@ -317,40 +404,17 @@ impl LiveState {
         if inner.epoch != epoch {
             return;
         }
-        let Playback::Active { config, origin_ms } = &inner.playback else {
+        let Some(active) = inner.playback.active_mut() else {
             return;
         };
-        let Some(audio) = &config.header.audio else {
-            return;
-        };
-        if ts_ms < *origin_ms || inner.last_seq[1].is_some_and(|last| seq <= last) {
-            return;
+        match active.check_sample(Stream::Audio, seq, sample.len(), ts_ms) {
+            SampleAction::Ignore => {}
+            SampleAction::Reset => {
+                inner.reset_timeline();
+                self.updated.send_replace(());
+            }
+            SampleAction::Accept(dts) => active.append_audio(sample, seq, dts),
         }
-        let rate = u64::from(audio.sample_rate);
-        let source_dts = ts_ms.saturating_sub(*origin_ms).saturating_mul(rate) / 1000;
-        let gap = inner.last_seq[1].is_some_and(|last| last.checked_add(1) != Some(seq));
-        let clock_jump =
-            inner.last_seq[1].is_some() && source_dts.abs_diff(inner.audio_next_dts) > rate / 10;
-        if gap
-            || clock_jump
-            || inner.pending_bytes.saturating_add(sample.len()) > MAX_PENDING_BYTES
-            || inner.audio_count >= rate * MAX_PENDING_SECONDS / u64::from(AAC_FRAME_TICKS)
-        {
-            inner.reset_timeline();
-            self.updated.send_replace(());
-            return;
-        }
-        if inner.last_seq[1].is_none() {
-            inner.audio_next_dts = source_dts;
-        }
-        if inner.pending.audio.is_empty() {
-            inner.pending.audio_start = inner.audio_next_dts;
-        }
-        inner.audio_next_dts += u64::from(AAC_FRAME_TICKS);
-        inner.last_seq[1] = Some(seq);
-        inner.audio_count += 1;
-        inner.pending_bytes += sample.len();
-        inner.pending.audio.push((AAC_FRAME_TICKS, sample));
     }
 
     fn playlist(&self) -> Option<String> {
@@ -402,9 +466,9 @@ impl LiveInner {
 
     fn reset_timeline(&mut self) {
         self.playback = match mem::take(&mut self.playback) {
-            Playback::Active { config, .. } => {
+            Playback::Active(active) => {
                 self.discontinuities += 1;
-                Playback::WaitingForKeyframe(config)
+                Playback::WaitingForKeyframe(active.config)
             }
             other => other,
         };
@@ -414,30 +478,40 @@ impl LiveInner {
         }
         self.live = None;
         self.parts.clear();
-        self.segment_start = None;
-        self.video_count = 0;
-        self.audio_count = 0;
-        self.pending_bytes = 0;
-        self.audio_next_dts = 0;
-        self.last_seq = [None; 2];
-        self.pending = PendingPart::default();
         self.segments.clear();
     }
 
-    fn finish_segment(&mut self, end: u64, start: u64) {
-        self.segments.push_back(Segment {
-            id: self.next_segment,
-            duration: (end - start) as f32 / TIMESCALE as f32,
-            parts: mem::take(&mut self.parts),
-        });
-        while self.segments.len() > WINDOW {
-            self.segments.pop_front();
+    /// Commit a muxed part and return its now-empty sample buffers to the writer.
+    fn publish_part(
+        &mut self,
+        part: Part,
+        pending: PendingPart,
+        end: u64,
+        end_segment: bool,
+    ) -> Option<&mut ActivePlayback> {
+        let active = self.playback.active_mut()?;
+        active.pending = pending;
+        self.next_fragment = self.next_fragment.wrapping_add(1);
+        if let Some(sender) = &self.live {
+            let _ = sender.send(part.bytes.clone());
         }
-        self.next_segment += 1;
-        self.segment_start = Some(end);
-        self.video_count = 0;
-        self.audio_count = 0;
-        self.pending_bytes = 0;
+        self.parts.push(part);
+        if end_segment {
+            self.segments.push_back(Segment {
+                id: self.next_segment,
+                duration: (end - active.segment.start) as f32 / TIMESCALE as f32,
+                parts: mem::take(&mut self.parts),
+            });
+            while self.segments.len() > WINDOW {
+                self.segments.pop_front();
+            }
+            self.next_segment += 1;
+            active.segment = SegmentProgress {
+                start: end,
+                ..Default::default()
+            };
+        }
+        Some(active)
     }
 }
 
@@ -655,12 +729,14 @@ mod tests {
     use indra_core::stream::{AudioConfig, Codec};
 
     use super::*;
+    use crate::annexb::fixtures::{PPS, SPS};
 
-    const SPS: &[u8] = &[
-        0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
-        0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
-    ];
-    const PPS: &[u8] = &[0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
+    fn active(inner: &LiveInner) -> &ActivePlayback {
+        let Playback::Active(active) = &inner.playback else {
+            panic!("expected active playback");
+        };
+        active
+    }
 
     fn current_header(state: &LiveState) -> StreamHeader {
         let inner = state.lock();
@@ -726,7 +802,7 @@ mod tests {
         // [18-21] = 5 complete segments, [22-25] pending.
         let inner = state.lock();
         assert_eq!(inner.segments.len(), 5);
-        assert_eq!(inner.pending.video.len(), 4);
+        assert_eq!(active(&inner).pending.video.len(), 4);
         // Each segment spans 4 AUs = 2 s at fps 2.
         assert!(inner.segments.iter().all(|seg| seg.duration == 2.0));
         drop(inner);
@@ -762,7 +838,10 @@ mod tests {
         state.push_video(au(1), 0, true, 0, 0);
         state.push_video(au(1), 0, false, 0, 0);
         state.push_video(au(2), 3, false, 1500, 0);
-        assert!(state.lock().pending.video.is_empty());
+        assert!(matches!(
+            state.lock().playback,
+            Playback::WaitingForKeyframe(_)
+        ));
         state.push_video(au(3), 4, true, 2000, 0);
         state.push_video(au(4), 5, false, 2500, 0);
         state.push_video(au(5), 6, true, 3000, 0);
@@ -773,6 +852,31 @@ mod tests {
                 .contains("#EXT-X-DISCONTINUITY-SEQUENCE:1")
         );
         assert_eq!(state.lock().segments[0].duration, 1.0);
+    }
+
+    #[test]
+    fn audio_gap_discards_the_timeline_until_a_new_keyframe() {
+        let state = state_with_av_header(2);
+        let sample = Bytes::from_static(b"aac");
+        state.push_video(au(0), 10, true, 1000, 0);
+        state.push_audio(sample.clone(), 5, 1000, 0);
+        state.push_audio(sample.clone(), 5, 1000, 0);
+        assert_eq!(active(&state.lock()).pending.audio.len(), 1);
+
+        state.push_audio(sample.clone(), 7, 1042, 0);
+        state.push_audio(sample.clone(), 8, 1063, 0);
+        state.push_video(au(1), 11, false, 1500, 0);
+        assert!(matches!(
+            state.lock().playback,
+            Playback::WaitingForKeyframe(_)
+        ));
+
+        state.push_video(au(2), 0, true, 0, 0);
+        state.push_audio(sample, 0, 0, 0);
+        let inner = state.lock();
+        assert_eq!(inner.discontinuities, 1);
+        assert_eq!(active(&inner).last_seq, [Some(0), Some(0)]);
+        assert_eq!(active(&inner).audio_next_dts, u64::from(AAC_FRAME_TICKS));
     }
 
     #[test]
@@ -792,8 +896,8 @@ mod tests {
         assert_eq!(inner.segments.len(), 1);
         // Pre-IDR audio is dropped. The first two accepted samples are
         // included in segment 0; the sample after the cut remains pending.
-        assert_eq!(inner.pending.audio.len(), 1);
-        assert_eq!(inner.pending.audio[0].1.as_ref(), b"a3");
+        assert_eq!(active(&inner).pending.audio.len(), 1);
+        assert_eq!(active(&inner).pending.audio[0].1.as_ref(), b"a3");
         drop(inner);
 
         // The segment must contain two trafs (audio track present).
@@ -938,36 +1042,19 @@ mod tests {
     /// Walks a segment's moof and returns (`track_id`, tfdt, duration sum)
     /// per traf.
     fn traf_timings(seg: &[u8]) -> Vec<(u32, u64, u64)> {
-        fn boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
-            let mut out = Vec::new();
-            let mut pos = 0;
-            while pos + 8 <= data.len() {
-                let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                out.push((
-                    data[pos + 4..pos + 8].try_into().unwrap(),
-                    pos + 8..pos + size,
-                ));
-                pos += size;
-            }
-            out
-        }
-        fn find<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-            boxes(data)
-                .into_iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, r)| &data[r])
-        }
-        let moof = find(seg, b"moof").unwrap();
-        boxes(moof)
+        use crate::fmp4::test_boxes::{find_box, top_level_boxes};
+
+        let moof = find_box(seg, b"moof").unwrap();
+        top_level_boxes(moof)
             .into_iter()
             .filter(|(n, _)| n == b"traf")
             .map(|(_, r)| {
                 let traf = &moof[r];
-                let tfhd = find(traf, b"tfhd").unwrap();
+                let tfhd = find_box(traf, b"tfhd").unwrap();
                 let track_id = u32::from_be_bytes(tfhd[4..8].try_into().unwrap());
-                let tfdt = find(traf, b"tfdt").unwrap();
+                let tfdt = find_box(traf, b"tfdt").unwrap();
                 let base = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
-                let trun = find(traf, b"trun").unwrap();
+                let trun = find_box(traf, b"trun").unwrap();
                 let count = u32::from_be_bytes(trun[4..8].try_into().unwrap()) as usize;
                 let start = if trun[3] & 4 != 0 { 16 } else { 12 };
                 let mut sum = 0u64;
@@ -1013,12 +1100,12 @@ mod tests {
         for seq in 0..44_100u64 {
             let ts = 100 + seq * 1024 * 1000 / 44_100;
             let vseq = ts / 1000;
-            if state.lock().last_seq[0] != Some(vseq) {
+            if active(&state.lock()).last_seq[0] != Some(vseq) {
                 state.push_video(au(0), vseq, true, vseq * 1000, 0);
             }
             state.push_audio(Bytes::from_static(b"aac"), seq, ts, 0);
         }
-        assert_eq!(state.lock().audio_next_dts, 4410 + 44_100 * 1024);
+        assert_eq!(active(&state.lock()).audio_next_dts, 4410 + 44_100 * 1024);
         let inner = state.lock();
         for segment in &inner.segments {
             let audio = traf_timings(&segment.parts[0].bytes)
@@ -1086,7 +1173,10 @@ mod tests {
         let header = current_header(&state);
         state.set_session(2, Some(&header)).unwrap();
         state.push_video(au(0), 502, true, 502_000, 0); // queued old epoch
-        assert!(state.lock().pending.video.is_empty());
+        assert!(matches!(
+            state.lock().playback,
+            Playback::WaitingForKeyframe(_)
+        ));
         state.push_video(au(0), 0, true, 0, 2);
         state.push_video(au(0), 1, true, 1000, 2);
         assert!(state.segment(0).is_none());
@@ -1105,7 +1195,7 @@ mod tests {
                 state.push_video(au(0), seq, seq == 0, seq * 1000, 0);
             }
             let inner = state.lock();
-            assert!(inner.pending.video.is_empty());
+            assert!(matches!(inner.playback, Playback::WaitingForKeyframe(_)));
             assert!(inner.parts.is_empty());
         }
     }

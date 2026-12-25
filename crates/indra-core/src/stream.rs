@@ -256,12 +256,14 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
+    /// AAC sampling frequencies indexed by the ADTS or AudioSpecificConfig rate field.
+    pub const SAMPLE_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+
     // The two-byte AAC-LC configuration must agree with the advertised audio track.
     fn validate(&self) -> Result<(), FrameError> {
-        const SAMPLE_RATES: [u32; 13] = [
-            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-            8_000, 7_350,
-        ];
         let &[first, second] = self.asc.as_slice() else {
             return Err(FrameError::Codec);
         };
@@ -275,7 +277,7 @@ impl AudioConfig {
         if object_type != 2
             || second & 7 != 0
             || self.sample_rate > u32::from(u16::MAX)
-            || SAMPLE_RATES.get(rate_index) != Some(&self.sample_rate)
+            || Self::SAMPLE_RATES.get(rate_index) != Some(&self.sample_rate)
             || self.channels != channels
         {
             return Err(FrameError::Codec);
@@ -450,30 +452,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_stream_tag_is_rejected() {
-        let mut wire = Frame {
+    fn empty_video_frame() -> Vec<u8> {
+        Frame {
             seq: 0,
             timestamp_ms: 0,
             stream: Stream::Video,
             payload: Bytes::new(),
         }
         .encode()
-        .to_vec();
+        .to_vec()
+    }
+
+    #[test]
+    fn unknown_stream_tag_is_rejected() {
+        let mut wire = empty_video_frame();
         wire[20] = 9; // stream byte
         assert_eq!(Frame::decode(Bytes::from(wire)), Err(FrameError::Codec));
     }
 
     #[test]
     fn oversized_payload_len_is_rejected_before_trust() {
-        let mut wire = Frame {
-            seq: 0,
-            timestamp_ms: 0,
-            stream: Stream::Video,
-            payload: Bytes::new(),
-        }
-        .encode()
-        .to_vec();
+        let mut wire = empty_video_frame();
         // Forge a payload_len above the cap.
         wire[16..20].copy_from_slice(&(MAX_FRAME_LEN + 1).to_be_bytes());
         assert_eq!(

@@ -279,15 +279,10 @@ impl TsDemuxer {
     }
 
     fn handle_pat(&mut self, section: &[u8]) {
-        if section.first() != Some(&0) {
-            return;
-        }
-        // table_id(1) flags+section_length(2) ts_id(2) ver(1) sec(1) last(1)
-        let Some(section_len) = section_length(section) else {
+        let Some(section) = table_section(section, 0) else {
             return;
         };
-        let end = (3 + section_len).saturating_sub(4).min(section.len()); // minus CRC
-        let Some(entries) = section.get(8..end) else {
+        let Some(entries) = section.get(8..) else {
             return;
         };
         for entry in entries.as_chunks::<4>().0 {
@@ -310,19 +305,15 @@ impl TsDemuxer {
     }
 
     fn handle_pmt(&mut self, section: &[u8]) {
-        if section.first() != Some(&2) {
-            return;
-        }
-        let Some(section_len) = section_length(section) else {
+        let Some(section) = table_section(section, 2) else {
             return;
         };
-        let end = (3 + section_len).saturating_sub(4).min(section.len()); // minus CRC
         let Some(program_info_len_bytes) = section.get(10..12) else {
             return;
         };
         let program_info_len = (usize::from(program_info_len_bytes[0] & 0x0f) << 8)
             | usize::from(program_info_len_bytes[1]);
-        let Some(mut rest) = section.get(12 + program_info_len..end) else {
+        let Some(mut rest) = section.get(12 + program_info_len..) else {
             return;
         };
         let mut video = None;
@@ -400,17 +391,20 @@ fn parse_pts(b: &[u8; 5]) -> u64 {
         | u64::from(b[4] >> 1)
 }
 
+/// The section includes a three-byte prefix and a trailing four-byte CRC.
+fn table_section(section: &[u8], table_id: u8) -> Option<&[u8]> {
+    if section.first()? != &table_id {
+        return None;
+    }
+    let end = (3 + section_length(section)?).checked_sub(4)?;
+    section.get(..end)
+}
+
 /// Reads the 12-bit `section_length` field of a PSI section (bytes 1..3).
 fn section_length(section: &[u8]) -> Option<usize> {
     let b = section.get(1..3)?;
     Some((usize::from(b[0] & 0x0f) << 8) | usize::from(b[1]))
 }
-
-/// Sampling rates by ADTS `sampling_frequency_index`.
-const SAMPLE_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
 
 /// A configuration change precedes the first frame that uses it.
 #[derive(Debug, PartialEq, Eq)]
@@ -457,7 +451,7 @@ impl AdtsSplitter {
                 | usize::from(self.buf[5] >> 5);
             let header_len = if protection_absent { 7 } else { 9 };
             if profile != 1
-                || !(2..SAMPLE_RATES.len()).contains(&usize::from(sfi))
+                || !(2..AudioConfig::SAMPLE_RATES.len()).contains(&usize::from(sfi))
                 || !(1..=7).contains(&channels)
                 || self.buf[6] & 3 != 0
                 || frame_len < header_len
@@ -487,7 +481,7 @@ impl AdtsSplitter {
                 ];
                 events.push(AdtsEvent::Config(AudioConfig {
                     asc,
-                    sample_rate: SAMPLE_RATES[usize::from(sfi)],
+                    sample_rate: AudioConfig::SAMPLE_RATES[usize::from(sfi)],
                     channels: if channels == 7 { 8 } else { channels },
                 }));
             }
@@ -680,6 +674,19 @@ pub(crate) mod tests {
         let mut stream = pat_pmt();
         let video = crate::ingest::tests::video_input();
         stream.extend(packets_for(VIDEO_PID, &pes(0xe0, Some(90_000), &video)));
+        stream
+    }
+
+    /// A second PES releases the first one without closing the publisher.
+    pub(crate) fn video_ts_with_next_pes() -> Vec<u8> {
+        let mut stream = video_ts();
+        let mut next = ts_packet(
+            VIDEO_PID,
+            true,
+            &pes(0xe0, Some(99_000), &[0, 0, 1, 0x41, 0x80]),
+        );
+        next[3] |= 1; // continuity counter
+        stream.extend(next);
         stream
     }
 

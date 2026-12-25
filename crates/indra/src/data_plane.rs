@@ -349,10 +349,7 @@ impl Distributor {
                 result?.clone().expect("waited for a session"),
             _ = conn.closed() => bail!("child disconnected while waiting for the source"),
         };
-        anyhow::ensure!(
-            subscribe.epoch == 0 || subscribe.epoch == session.epoch,
-            "stale stream epoch"
-        );
+        validate_subscription(&subscribe, &session)?;
         let metadata = session.encode()?;
         // Subscribe before writing metadata so we retain frames that arrive during the write.
         let frames = self.subscribe();
@@ -420,6 +417,19 @@ impl ChildSubscription<'_> {
     }
 }
 
+/// Both sides of the handshake must agree on the identity and epoch.
+fn validate_subscription(request: &Subscribe, session: &StreamSession) -> Result<()> {
+    anyhow::ensure!(
+        session.root == request.root && session.epoch != 0,
+        "invalid stream identity"
+    );
+    anyhow::ensure!(
+        request.epoch == 0 || request.epoch == session.epoch,
+        "stale stream epoch"
+    );
+    Ok(())
+}
+
 /// A successful subscription. Opening it has no effect on the current
 /// distributor or playback, so an existing parent can keep streaming.
 #[derive(Debug)]
@@ -447,14 +457,7 @@ impl Upstream {
             let mut metadata = vec![0; length];
             recv.read_exact(&mut metadata).await?;
             let session = StreamSession::decode(&metadata)?;
-            anyhow::ensure!(
-                session.root == subscribe.root && session.epoch != 0,
-                "invalid stream identity"
-            );
-            anyhow::ensure!(
-                subscribe.epoch == 0 || subscribe.epoch == session.epoch,
-                "stale stream epoch"
-            );
+            validate_subscription(&subscribe, &session)?;
             Ok::<_, anyhow::Error>((recv, session))
         })
         .await
@@ -487,7 +490,11 @@ impl Upstream {
 
     /// A forward-only parent must also reject incompatible codec changes.
     /// Check the subscription before retiring the old forwarding task.
-    pub fn prepare(&self, distributor: &Distributor, live: Option<&LiveState>) -> Result<()> {
+    pub fn prepare(
+        self,
+        distributor: Arc<Distributor>,
+        live: Option<&LiveState>,
+    ) -> Result<PreparedUpstream> {
         if let Some(current) = distributor.session.borrow().as_ref()
             && current.epoch == self.session.epoch
         {
@@ -499,18 +506,33 @@ impl Upstream {
         if let Some(live) = live {
             live.set_session(self.session.epoch, self.session.header.as_ref())?;
         }
-        Ok(())
+        Ok(PreparedUpstream {
+            upstream: self,
+            distributor,
+        })
     }
+}
 
-    /// Install the session before the new parent is announced. The previous
-    /// upstream must have stopped publishing before this call.
-    pub fn start(self, distributor: Arc<Distributor>) -> (JoinHandle<Result<()>>, VideoProgress) {
+/// Only a prepared upstream can start forwarding, and only to the distributor
+/// whose current session it was checked against.
+pub(crate) struct PreparedUpstream {
+    upstream: Upstream,
+    distributor: Arc<Distributor>,
+}
+
+impl PreparedUpstream {
+    /// Install the session after the previous upstream has stopped publishing.
+    pub fn start(self) -> (JoinHandle<Result<()>>, VideoProgress) {
         let Self {
+            upstream,
+            distributor,
+        } = self;
+        let Upstream {
             conn,
             recv,
             session,
             buf,
-        } = self;
+        } = upstream;
         let progress = VideoProgress::new(
             session.header.as_ref().map_or(10, |header| header.fps),
             network_grace(&conn),
@@ -827,14 +849,34 @@ mod tests {
         Ok((server, client, server_conn, client_conn))
     }
 
+    fn serve_child(host: &Arc<Distributor>, conn: Connection) -> JoinHandle<Result<()>> {
+        let host = Arc::clone(host);
+        tokio::spawn(async move { host.serve_connection(conn).await })
+    }
+
+    #[test]
+    fn only_requests_can_use_a_wildcard_epoch() {
+        let request = |epoch| Subscribe { root: id(1), epoch };
+        let mut session = StreamSession {
+            root: id(1),
+            epoch: 42,
+            header: None,
+        };
+        assert!(validate_subscription(&request(0), &session).is_ok());
+        assert!(validate_subscription(&request(42), &session).is_ok());
+        assert!(validate_subscription(&request(41), &session).is_err());
+        session.epoch = 0;
+        assert!(validate_subscription(&request(0), &session).is_err());
+        session.epoch = 42;
+        session.root = id(2);
+        assert!(validate_subscription(&request(0), &session).is_err());
+    }
+
     #[tokio::test]
     async fn closing_a_waiting_subscription_releases_the_slot() -> Result<()> {
         let (server, client, server_conn, client_conn) = connections().await?;
         let host = Arc::new(Distributor::new(server.id(), 1));
-        let serving = tokio::spawn({
-            let host = Arc::clone(&host);
-            async move { host.serve_connection(server_conn).await }
-        });
+        let serving = serve_child(&host, server_conn);
         let mut send = client_conn.open_uni().await?;
         send.write_all(
             &Subscribe {
@@ -865,10 +907,7 @@ mod tests {
         let (server, client, server_conn, client_conn) = connections().await?;
         let host = Arc::new(Distributor::new(server.id(), 1));
         host.set_header(None)?;
-        let serving = tokio::spawn({
-            let host = Arc::clone(&host);
-            async move { host.serve_connection(server_conn).await }
-        });
+        let serving = serve_child(&host, server_conn);
         let watcher = Arc::new(Distributor::new(server.id(), 0));
         let mut frames = watcher.subscribe();
         let mut metadata = watcher.session.subscribe();
@@ -881,8 +920,9 @@ mod tests {
         )
         .await?;
         assert!(watcher.session.borrow().is_none());
-        upstream.prepare(&watcher, Some(&LiveState::new()))?;
-        let (upstream, _) = upstream.start(watcher);
+        let prepared = upstream.prepare(watcher, Some(&LiveState::new()))?;
+        assert!(metadata.borrow().is_none());
+        let (upstream, _) = prepared.start();
         let session = time::timeout(Duration::from_secs(2), metadata.wait_for(Option::is_some))
             .await??
             .clone()
@@ -914,10 +954,7 @@ mod tests {
             let (server, client, server_conn, client_conn) = connections().await?;
             let host = Arc::new(Distributor::new(server.id(), 1));
             host.set_header(None)?;
-            let serving = tokio::spawn({
-                let host = Arc::clone(&host);
-                async move { host.serve_connection(server_conn).await }
-            });
+            let serving = serve_child(&host, server_conn);
             let mut send = client_conn.open_uni().await?;
             send.write_all(
                 &Subscribe {

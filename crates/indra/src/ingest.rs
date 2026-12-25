@@ -69,9 +69,8 @@ impl Ingest {
     /// Publishes complete frames and retains partial input until the next call.
     pub fn feed(&mut self, bytes: &[u8], distributor: &Distributor) -> Result<()> {
         if let Some(transport) = &mut self.transport {
-            for pes in transport.demux.feed(bytes) {
-                transport.feed_pes(&pes, &mut self.video, distributor)?;
-            }
+            let packets = transport.demux.feed(bytes);
+            transport.publish_packets(packets, &mut self.video, distributor)?;
         } else {
             self.video.feed(bytes, None, distributor)?;
         }
@@ -79,13 +78,12 @@ impl Ingest {
     }
 
     /// Flushes the final transport packets before the last video access unit.
-    pub fn finish(&mut self, distributor: &Distributor) -> Result<()> {
+    pub fn finish(mut self, distributor: &Distributor) -> Result<()> {
         if let Some(transport) = &mut self.transport {
-            for pes in transport.demux.finish() {
-                transport.feed_pes(&pes, &mut self.video, distributor)?;
-            }
+            let packets = transport.demux.finish();
+            transport.publish_packets(packets, &mut self.video, distributor)?;
         }
-        for au in self.video.splitter.finish() {
+        if let Some(au) = self.video.splitter.finish() {
             self.video.publish(au, self.video.pts, distributor)?;
         }
         Ok(())
@@ -154,6 +152,18 @@ impl Video {
 }
 
 impl Transport {
+    fn publish_packets(
+        &mut self,
+        packets: Vec<PesPayload>,
+        video: &mut Video,
+        distributor: &Distributor,
+    ) -> Result<()> {
+        for pes in packets {
+            self.feed_pes(&pes, video, distributor)?;
+        }
+        Ok(())
+    }
+
     fn feed_pes(
         &mut self,
         pes: &PesPayload,
@@ -235,19 +245,9 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn video_input() -> Vec<u8> {
-        let sps = [
-            0x67, 0x64, 0x00, 0x0d, 0xac, 0xb2, 0x02, 0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03,
-            0x00, 0x20, 0x00, 0x00, 0x07, 0x91, 0xe2, 0x85, 0x49,
-        ];
-        let pps = [0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0];
+        use crate::annexb::fixtures::{PPS, SPS};
         let mut bytes = Vec::new();
-        for nal in [
-            &sps[..],
-            &pps[..],
-            &[0x65, 0x80],
-            &[0x41, 0x80],
-            &[0x41, 0x80],
-        ] {
+        for nal in [SPS, PPS, &[0x65, 0x80], &[0x41, 0x80], &[0x41, 0x80]] {
             bytes.extend_from_slice(&[0, 0, 0, 1]);
             bytes.extend_from_slice(nal);
         }
