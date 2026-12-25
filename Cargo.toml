@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
-# iroh stack — versions pinned per project plan, do not bump casually.
 iroh = "1.0.3"
 iroh-base = "1.0.3"
 iroh-gossip = "0.101.0"
