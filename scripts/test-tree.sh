@@ -19,7 +19,6 @@ export RUST_LOG=indra=info
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$script_dir/.." && pwd)"
 
-clip_path="${1:-$repo_dir/clip.h264}"
 fps="${INDRA_TEST_FPS:-30}"
 base_port="${INDRA_TEST_BASE_PORT:-8801}"
 startup_gap="${INDRA_TEST_STARTUP_GAP:-2}"
@@ -35,6 +34,7 @@ cleanup() {
         kill "${pids[@]}" 2>/dev/null || true
         wait "${pids[@]}" 2>/dev/null || true
     fi
+    rm -f -- "$log_dir/host.key" "$log_dir/clip.h264"
     printf 'Logs: %s\n' "$log_dir"
     exit "$status"
 }
@@ -45,12 +45,22 @@ fail() {
     return 1
 }
 
-if [[ ! -f "$clip_path" ]]; then
-    fail "H.264 clip not found: $clip_path"
-fi
-
 if [[ ! "$base_port" =~ ^[0-9]+$ ]] || ((base_port < 1 || base_port > 65532)); then
     fail "INDRA_TEST_BASE_PORT must be between 1 and 65532"
+fi
+
+if [[ ! "$fps" =~ ^[1-9][0-9]{0,2}$ ]] || ((fps > 240)); then
+    fail "INDRA_TEST_FPS must be between 1 and 240"
+fi
+
+if (($#)); then
+    clip_path="$1"
+    [[ -f "$clip_path" ]] || fail "H.264 clip not found: $clip_path"
+else
+    command -v ffmpeg >/dev/null || fail "Install FFmpeg or pass an H.264 file as the first argument"
+    clip_path="$log_dir/clip.h264"
+    ffmpeg -nostdin -loglevel error -f lavfi -i "testsrc2=size=640x360:rate=$fps" \
+        -t 4 -c:v h264 -pix_fmt yuv420p -g "$fps" -bf 0 -f h264 "$clip_path"
 fi
 
 printf 'Building indra...\n'

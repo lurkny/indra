@@ -1,2 +1,16 @@
-/target
-.codex
+/target/
+__pycache__/
+
+# Local credentials, host identities, and media
+*.key
+.env
+.env.*
+!.env.example
+.aws/
+*.h264
+
+# Editor and machine settings
+.idea/
+.vscode/
+.codex/
+.DS_Store

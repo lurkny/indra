@@ -21,21 +21,24 @@ cargo build --locked -p indra
 The examples use `target/debug/indra`. To build `target/release/indra`,
 add `--release` to the build command.
 
-## Play the example video
+## Play a test pattern
 
-This test uses two terminals on one computer. The host sends
-[`clip.h264`](clip.h264) repeatedly at 30 frames per second.
-The file has no audio.
+This test uses two terminals on one computer. The host repeats a short
+H.264 video without audio. Use FFmpeg with an H.264 encoder to create the file.
 
-**Keep the host key private.** Do not use the `host.key` file in this
-repository. Anyone with a copy can use the same host identity.
-Indra creates a key if the specified file does not exist.
+```sh
+ffmpeg -f lavfi -i testsrc2=size=640x360:rate=30 \
+  -t 4 -c:v h264 -pix_fmt yuv420p -g 30 -bf 0 -f h264 target/clip.h264
+```
+
+**Keep the host key private.** Indra creates the key on the first run.
+Keep it outside the repository. Anyone with a copy can use the same host identity.
 
 1. In the first terminal, start the host.
 
    ```sh
    ./target/debug/indra host --key-file "$HOME/.indra/host.key" \
-     --source clip.h264 --fps 30 --relay-mode disabled --dashboard-port 0
+     --source target/clip.h264 --fps 30 --relay-mode disabled --dashboard-port 0
    ```
 
 2. Copy the value after `host ticket:`. Keep the first terminal open.
@@ -97,7 +100,7 @@ of the source. The range is 1 to 240 frames per second. The default is 30.
 
 | Input option | Function |
 | --- | --- |
-| `--source clip.h264` | The host reads a raw H.264 Annex B file repeatedly. |
+| `--source target/clip.h264` | The host reads a raw H.264 Annex B file repeatedly. |
 | `--source -` | The host reads H.264 Annex B or MPEG-TS from standard input. The source controls the data rate. |
 | `--listen srt://127.0.0.1:9000` | The host receives MPEG-TS from an SRT caller. |
 | `--listen tcp://127.0.0.1:9000` | The host receives MPEG-TS over TCP. |
@@ -162,12 +165,13 @@ The player and the dashboard listen only on `127.0.0.1`.
 - The host dashboard is off by default. Use `--dashboard-port 0` to select
   a free port. The dashboard also supplies JSON data at `/api/status`.
 
-## Development
+## Crates and tests
 
 The [indra crate](crates/indra) contains the host and watcher.
 The [indra-core crate](crates/indra-core) defines the protocol and the rules
-for parent selection. See [Architecture](ARCHITECTURE.md) for the data flow
-and the message formats.
+for parent selection. The [indra-dashboard crate](crates/indra-dashboard)
+provides the optional host dashboard. See [Architecture](ARCHITECTURE.md)
+for the code map and the data flow.
 
 Run the workspace tests with Cargo.
 
@@ -178,6 +182,8 @@ cargo test --workspace --all-features --locked
 The [tree test](scripts/test-tree.sh) starts a host and four watchers.
 It checks parent selection when the host reaches its capacity.
 The test uses two forwarding peers and two low-latency players. It disables relays.
+By default, FFmpeg creates a temporary H.264 file. To use an existing file
+without FFmpeg, pass its path as the first argument to the script.
 
 ```sh
 bash scripts/test-tree.sh
