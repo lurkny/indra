@@ -94,6 +94,7 @@ flowchart TB
 
     subgraph binary["indra crate — executable runtime"]
         main["main.rs<br/>CLI and host/watch orchestration<br/>Iroh endpoint + router"]
+        telemetry["telemetry.rs<br/>host status, routes and frame sizes"]
         source["source.rs<br/>FrameSource + synthetic source"]
         annexb["annexb.rs<br/>H.264 parsing, AU splitting,<br/>SPS/PPS and file source"]
         ts["ts.rs<br/>MPEG-TS/PES demux<br/>ADTS/AAC splitting"]
@@ -106,6 +107,10 @@ flowchart TB
         parts["web/llhls.rs<br/>partial segments and playlist updates"]
     end
 
+    dashboard["indra-dashboard crate<br/>monitor page, /api/status and rate sampling"]
+    main -->|"host announcements"| telemetry
+    telemetry -->|"reads registrations and frames"| data
+    telemetry -->|"supplies telemetry"| dashboard
     main -->|"chooses / drives"| source
     main -->|"raw H.264 ingest"| annexb
     main -->|"MPEG-TS ingest"| ts
@@ -201,8 +206,23 @@ events and media bytes determine when a transition can happen.
 | Annex B | `Prefix` to `Picture` | Only a picture can emit an access unit. |
 | Playback | `VideoConfig` to `ActivePlayback` at the first IDR | Resetting the timeline drops the clocks, sequence numbers and pending samples together. |
 
-The dashboard observes a serializable `Phase`. The splitter and playback
-use enums to hold the current typed state between calls.
+The splitter and playback use enums to hold the current typed state
+between calls. The host translates its publisher state to the dashboard's
+`PublisherPhase` for display.
+
+## Host dashboard
+
+`indra-dashboard` owns the embedded page, the Axum routes for `/` and
+`/api/status`, the peer cache and the one-second rate sampler. Its inputs
+are peer reports, a stream of payload sizes and a callback that returns
+`HostStatus`. It builds independently of the binary, `indra-core` and iroh.
+
+When `--dashboard-port` is set, the host adapter in `telemetry.rs` binds
+a loopback listener and runs the monitor in the host task set. It reads
+frame headers from a broadcast subscription, so a slow dashboard can skip
+samples without delaying media. Direct child IDs, capacity and the session
+epoch come from the distributor on each request. Gossip supplies the
+remaining routes, which expire after the same interval as tree candidates.
 
 ## Parent selection and recovery
 

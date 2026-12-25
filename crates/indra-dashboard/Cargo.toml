@@ -1,0 +1,20 @@
+[package]
+name = "indra-dashboard"
+description = "Read-only HTTP dashboard for live broadcast health and peer topology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-stream = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

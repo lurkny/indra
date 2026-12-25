@@ -128,9 +128,8 @@ impl Request {
     }
 }
 
-/// Publisher state reported by the host dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Publisher state observed by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Waiting,
     Negotiating,

@@ -1575,6 +1575,7 @@ dependencies = [
  "bytes",
  "clap",
  "indra-core",
+ "indra-dashboard",
  "iroh",
  "iroh-gossip",
  "iroh-mdns-address-lookup",
@@ -1601,6 +1602,18 @@ dependencies = [
  "serde",
  "sha2",
  "zerocopy",
+]
+
+[[package]]
+name = "indra-dashboard"
+version = "0.1.1"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tower",
 ]
 
 [[package]]

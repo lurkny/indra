@@ -5,13 +5,13 @@
 //!   and optionally serves a local player.
 
 mod annexb;
-mod dashboard;
 mod data_plane;
 mod fmp4;
 mod ingest;
 mod network;
 mod publisher;
 mod source;
+mod telemetry;
 mod tree;
 mod ts;
 mod web;
@@ -43,12 +43,12 @@ use indra_core::STREAM_ALPN;
 use indra_core::control::{self, ControlMessage};
 
 use crate::annexb::AnnexBSource;
-use crate::dashboard::Dashboard;
 use crate::data_plane::Distributor;
 use crate::ingest::{Format, Ingest};
 use crate::network::NetworkPaths;
 use crate::publisher::{ListenAddr, Phase};
 use crate::source::{FrameSource, SyntheticSource};
+use crate::telemetry::HostDashboard;
 use crate::tree::{HeartbeatNonce, TreeEvent, TreeNode};
 use crate::web::LiveState;
 
@@ -248,6 +248,7 @@ async fn run_host(options: HostOptions) -> Result<()> {
     info!(%topic, "joining control gossip topic");
     let (sender, receiver) = gossip.subscribe(topic, vec![]).await?.split();
     let (state, phases) = watch::channel(Phase::Waiting);
+    let mut tasks = JoinSet::new();
     let dashboard = if let Some(port) = options.dashboard_port {
         let source = match (options.listen, source_path) {
             (Some(ListenAddr::Tcp(_)), _) => "TCP",
@@ -257,7 +258,8 @@ async fn run_host(options: HostOptions) -> Result<()> {
             _ => "Synthetic",
         };
         Some(
-            dashboard::start(
+            HostDashboard::start(
+                &mut tasks,
                 port,
                 endpoint.id(),
                 Arc::clone(&distributor),
@@ -269,7 +271,6 @@ async fn run_host(options: HostOptions) -> Result<()> {
     } else {
         None
     };
-    let mut tasks = JoinSet::new();
     tasks.spawn(log_gossip_events(receiver, dashboard));
 
     if let Some(listener) = listener {
@@ -498,7 +499,7 @@ async fn pump_gossip_events(mut receiver: GossipReceiver, tx: mpsc::Sender<TreeE
     }
 }
 
-async fn log_gossip_events(mut receiver: GossipReceiver, dashboard: Option<Arc<Dashboard>>) {
+async fn log_gossip_events(mut receiver: GossipReceiver, dashboard: Option<HostDashboard>) {
     while let Some((from, event)) = next_gossip_event(&mut receiver).await {
         if let TreeEvent::Message(decoded) = event {
             if let Some(dashboard) = &dashboard {
