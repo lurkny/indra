@@ -4,6 +4,7 @@ description = "p2p live-video distribution built on iroh"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 indra-core.workspace = true

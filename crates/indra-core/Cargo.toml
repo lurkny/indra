@@ -4,6 +4,7 @@ description = "Core wire types and protocol constants for the indra p2p video di
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 iroh-base = { workspace = true, features = ["key"] }

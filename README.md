@@ -198,3 +198,8 @@ cargo build --locked -p indra
 python3 scripts/test-broadcast.py target/debug/indra
 python3 scripts/test-broadcast.py target/debug/indra --low-latency
 ```
+
+## License
+
+You can use Indra under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

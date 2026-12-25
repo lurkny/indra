@@ -6,6 +6,7 @@ members = ["crates/indra-core", "crates/indra-dashboard", "crates/indra"]
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.98"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 iroh = "1.0.3"

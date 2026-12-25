@@ -4,6 +4,7 @@ description = "Read-only HTTP dashboard for live broadcast health and peer topol
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 axum.workspace = true
