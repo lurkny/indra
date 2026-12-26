@@ -30,7 +30,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing;
 use bytes::Bytes;
-use n0_future::stream;
+use futures_util::stream;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
@@ -717,14 +717,14 @@ async fn segment(State(state): State<Arc<LiveState>>, Path(name): Path<String>) 
             .parts
             .into_iter()
             .map(|part| Ok::<_, Infallible>(part.bytes));
-        Body::from_stream(stream::iter(chunks))
+        Body::from_stream(tokio_stream::iter(chunks))
     };
     ([(header::CONTENT_TYPE, "video/mp4")], body).into_response()
 }
 
 #[cfg(test)]
 mod tests {
-    use n0_future::StreamExt as _;
+    use tokio_stream::StreamExt as _;
 
     use indra_core::stream::{AudioConfig, Codec};
 

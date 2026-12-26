@@ -33,10 +33,10 @@ use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 use iroh_gossip::proto::TopicId;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_tickets::endpoint::EndpointTicket;
-use n0_future::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time;
+use tokio_stream::StreamExt as _;
 use tracing::{info, warn};
 
 use indra_core::STREAM_ALPN;

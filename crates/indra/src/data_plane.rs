@@ -27,11 +27,11 @@ use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use n0_future::StreamExt as _;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_stream::StreamExt as _;
 use tokio_util::codec::{Decoder, Encoder, FramedRead, LengthDelimitedCodec};
 use tracing::{info, warn};
 

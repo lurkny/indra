@@ -10,7 +10,7 @@ license.workspace = true
 axum.workspace = true
 serde.workspace = true
 tokio.workspace = true
-tokio-stream = "0.1"
+tokio-stream.workspace = true
 
 [dev-dependencies]
 serde_json = "1"

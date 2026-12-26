@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use n0_future::StreamExt;
 use srt_tokio::access::{RejectReason, ServerRejectReason};
 use srt_tokio::{ConnectionRequest, SrtIncoming, SrtListener};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::time::{self, Instant};
+use tokio_stream::StreamExt;
 use tokio_util::io::StreamReader;
 use tracing::{info, warn};
 
@@ -410,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn srt_caller_can_publish_and_reconnect() -> Result<()> {
-        use n0_future::SinkExt;
+        use futures_util::SinkExt as _;
         use srt_tokio::SrtSocket;
 
         let listener = "srt://127.0.0.1:0".parse::<ListenAddr>()?.bind().await?;

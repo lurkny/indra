@@ -6,11 +6,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use iroh::EndpointId;
-use n0_future::stream;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::{Stream as AsyncStream, StreamExt as _};
 use tracing::warn;
 
 use indra_core::control::ControlMessage;
@@ -99,34 +99,22 @@ fn host_status(
 
 // Read only the header from the existing broadcast tap. A slow monitor can
 // miss samples without delaying the distribution path.
-fn frame_samples(
-    rx: broadcast::Receiver<(u64, Bytes)>,
-) -> impl n0_future::Stream<Item = FrameSample> {
-    stream::unfold(rx, |mut rx| async move {
-        loop {
-            let wire = match rx.recv().await {
-                Ok((_, wire)) => wire,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
-            };
-            let Ok(header) = parse_header(&wire) else {
-                continue;
-            };
-            let len = header.payload_len.get();
-            let sample = if header.stream == Stream::Video.as_u8() {
-                FrameSample::Video(len)
-            } else {
-                FrameSample::Audio(len)
-            };
-            return Some((sample, rx));
-        }
+fn frame_samples(rx: broadcast::Receiver<(u64, Bytes)>) -> impl AsyncStream<Item = FrameSample> {
+    BroadcastStream::new(rx).filter_map(|item| {
+        let (_, wire) = item.ok()?;
+        let header = parse_header(&wire).ok()?;
+        let len = header.payload_len.get();
+        Some(if header.stream == Stream::Video.as_u8() {
+            FrameSample::Video(len)
+        } else {
+            FrameSample::Audio(len)
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;
-    use n0_future::StreamExt;
 
     use indra_core::stream::Frame;
 
@@ -171,8 +159,7 @@ mod tests {
             tx.send((1, wire)).unwrap();
         }
         drop(tx);
-        let samples = frame_samples(rx);
-        tokio::pin!(samples);
+        let mut samples = frame_samples(rx);
         assert!(matches!(samples.next().await, Some(FrameSample::Audio(3))));
         assert!(matches!(samples.next().await, Some(FrameSample::Video(4))));
         assert!(samples.next().await.is_none());
