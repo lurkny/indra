@@ -16,6 +16,9 @@
 //! [`FrameSource`]: crate::source::FrameSource
 
 use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,10 +27,12 @@ use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use n0_future::StreamExt as _;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_util::codec::{Decoder, Encoder, FramedRead, LengthDelimitedCodec};
 use tracing::{info, warn};
 
 use indra_core::stream::{
@@ -351,12 +356,12 @@ impl Distributor {
         };
         validate_subscription(&subscribe, &session)?;
         let metadata = session.encode()?;
+        let mut metadata_frame = BytesMut::with_capacity(4 + metadata.len());
+        metadata_codec().encode(Bytes::from(metadata), &mut metadata_frame)?;
         // Subscribe before writing metadata so we retain frames that arrive during the write.
         let frames = self.subscribe();
         let mut send = conn.open_uni().await.context("open data stream")?;
-        send.write_all(&(metadata.len() as u32).to_be_bytes())
-            .await?;
-        send.write_all(&metadata).await?;
+        send.write_chunk(metadata_frame.freeze()).await?;
         Ok(ChildSubscription {
             send,
             frames,
@@ -430,59 +435,140 @@ fn validate_subscription(request: &Subscribe, session: &StreamSession) -> Result
     Ok(())
 }
 
+fn metadata_codec() -> LengthDelimitedCodec {
+    LengthDelimitedCodec::builder()
+        .max_frame_length(MAX_METADATA_LEN)
+        .new_codec()
+}
+
+#[derive(Debug)]
+enum WireFrameError {
+    Io(io::Error),
+    Frame(FrameError),
+}
+
+impl fmt::Display for WireFrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(f),
+            Self::Frame(err) => err.fmt(f),
+        }
+    }
+}
+
+impl Error for WireFrameError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Frame(err) => Some(err),
+        }
+    }
+}
+
+impl From<io::Error> for WireFrameError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<FrameError> for WireFrameError {
+    fn from(err: FrameError) -> Self {
+        Self::Frame(err)
+    }
+}
+
+/// Decodes wire-encoded [`Frame`] slices without copying their payloads.
+#[derive(Debug, Default)]
+struct WireFrameDecoder;
+
+impl Decoder for WireFrameDecoder {
+    type Item = Bytes;
+    type Error = WireFrameError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if src.len() < FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+        // parse_header enforces the payload-length cap before we trust it.
+        let header = stream::parse_header(src)?;
+        let total = FRAME_HEADER_LEN + header.payload_len.get() as usize;
+        if src.len() < total {
+            src.reserve(total - src.len());
+            return Ok(None);
+        }
+        Ok(Some(src.split_to(total).freeze()))
+    }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if let Some(frame) = self.decode(buf)? {
+            return Ok(Some(frame));
+        }
+        if buf.is_empty() {
+            Ok(None)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "upstream ended within a frame",
+            )
+            .into())
+        }
+    }
+}
+
 /// A successful subscription. Opening it has no effect on the current
 /// distributor or playback, so an existing parent can keep streaming.
 #[derive(Debug)]
 pub struct Upstream {
     conn: Connection,
-    recv: RecvStream,
+    frames: FramedRead<RecvStream, WireFrameDecoder>,
     session: StreamSession,
-    buf: BytesMut,
+    confirmed: Option<Bytes>,
 }
 
 impl Upstream {
     /// Requests a stream and validates the parent's session before accepting any frames.
     pub async fn subscribe(conn: Connection, subscribe: Subscribe) -> Result<Self> {
-        let (recv, session) = time::timeout(UPSTREAM_IDLE_TIMEOUT, async {
+        let (frames, session) = time::timeout(UPSTREAM_IDLE_TIMEOUT, async {
             let mut send = conn.open_uni().await.context("open subscribe stream")?;
             send.write_all(&subscribe.encode())
                 .await
                 .context("send subscribe header")?;
             send.finish()?;
-            let mut recv = conn.accept_uni().await.context("accept data stream")?;
-            let mut length = [0; 4];
-            recv.read_exact(&mut length).await?;
-            let length = u32::from_be_bytes(length) as usize;
-            anyhow::ensure!(length <= MAX_METADATA_LEN, "oversized session metadata");
-            let mut metadata = vec![0; length];
-            recv.read_exact(&mut metadata).await?;
+            let recv = conn.accept_uni().await.context("accept data stream")?;
+            let mut reader = FramedRead::with_capacity(recv, metadata_codec(), READ_CHUNK_LEN);
+            let metadata = reader
+                .next()
+                .await
+                .context("upstream closed before session metadata")?
+                .context("read session metadata")?;
             let session = StreamSession::decode(&metadata)?;
             validate_subscription(&subscribe, &session)?;
-            Ok::<_, anyhow::Error>((recv, session))
+            Ok::<_, anyhow::Error>((reader.map_decoder(|_| WireFrameDecoder), session))
         })
         .await
         .context("upstream handshake timed out")??;
         Ok(Self {
             conn,
-            recv,
+            frames,
             session,
-            buf: BytesMut::new(),
+            confirmed: None,
         })
     }
 
     /// A backup must deliver video before it can replace a stalled parent.
     /// Retain the complete first video frame for forwarding on acceptance.
     pub async fn confirm_video(&mut self) -> Result<()> {
+        if self.confirmed.is_some() {
+            return Ok(());
+        }
         loop {
-            self.buf.resize(FRAME_HEADER_LEN, 0);
-            self.recv.read_exact(&mut self.buf).await?;
-            let header = *stream::parse_header(&self.buf)?;
-            let len = header.payload_len.get() as usize;
-            self.buf.resize(FRAME_HEADER_LEN + len, 0);
-            self.recv
-                .read_exact(&mut self.buf[FRAME_HEADER_LEN..])
-                .await?;
-            if header.stream == Stream::Video.as_u8() {
+            let wire = self
+                .frames
+                .next()
+                .await
+                .context("upstream closed before delivering video")??;
+            if stream::parse_header(&wire)?.stream == Stream::Video.as_u8() {
+                self.confirmed = Some(wire);
                 return Ok(());
             }
         }
@@ -529,9 +615,9 @@ impl PreparedUpstream {
         } = self;
         let Upstream {
             conn,
-            recv,
+            frames,
             session,
-            buf,
+            confirmed,
         } = upstream;
         let progress = VideoProgress::new(
             session.header.as_ref().map_or(10, |header| header.fps),
@@ -553,67 +639,61 @@ impl PreparedUpstream {
         });
         let task = tokio::spawn(run_upstream(
             conn,
-            recv,
+            frames,
             distributor,
             epoch,
             check,
-            buf,
+            confirmed,
             progress.clone(),
         ));
         (task, progress)
     }
 }
 
-/// Forward frames until the connection ends or the parent goes idle.
-async fn run_upstream(
-    conn: Connection,
-    mut recv: RecvStream,
-    distributor: Arc<Distributor>,
+fn forward_wire_frame(
+    wire: Bytes,
+    distributor: &Distributor,
     epoch: u64,
-    check: PayloadCheck,
-    mut buf: BytesMut,
-    progress: VideoProgress,
+    progress: &VideoProgress,
+    stats: &mut Stats,
 ) -> Result<()> {
-    let mut stats = Stats::new(check);
-    loop {
-        // This includes any frame retained by confirm_video.
-        while let Some(wire) = try_peel_frame(&mut buf)? {
-            // The decoder and the distributor share the original frame bytes.
-            let frame = Frame::decode(wire.clone())?;
-            if frame.stream == Stream::Video {
-                progress.record();
-            }
-            stats.record(&frame);
-            if distributor.epoch() == Some(epoch) {
-                distributor.publish_encoded(wire);
-            }
-        }
-        let chunk =
-            match time::timeout(UPSTREAM_IDLE_TIMEOUT, recv.read_chunk(READ_CHUNK_LEN)).await {
-                Err(_) => bail!("upstream idle for {UPSTREAM_IDLE_TIMEOUT:?}"),
-                Ok(result) => result.context("read chunk")?,
-            };
-        let Some(chunk) = chunk else { break };
-        buf.extend_from_slice(&chunk);
+    // The decoder and the distributor share the original frame bytes.
+    let frame = Frame::decode(wire.clone())?;
+    if frame.stream == Stream::Video {
+        progress.record();
     }
-    anyhow::ensure!(buf.is_empty(), "upstream ended within a frame");
-    stats.report_final(conn.remote_id());
+    stats.record(&frame);
+    if distributor.epoch() == Some(epoch) {
+        distributor.publish_encoded(wire);
+    }
     Ok(())
 }
 
-/// Removes one complete frame from `buf`. Returns `Ok(None)` and leaves the
-/// bytes intact if the next frame is incomplete.
-fn try_peel_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, FrameError> {
-    if buf.len() < FRAME_HEADER_LEN {
-        return Ok(None);
+/// Forward frames until the connection ends or the parent goes idle.
+async fn run_upstream(
+    conn: Connection,
+    mut frames: FramedRead<RecvStream, WireFrameDecoder>,
+    distributor: Arc<Distributor>,
+    epoch: u64,
+    check: PayloadCheck,
+    confirmed: Option<Bytes>,
+    progress: VideoProgress,
+) -> Result<()> {
+    let mut stats = Stats::new(check);
+    if let Some(wire) = confirmed {
+        forward_wire_frame(wire, &distributor, epoch, &progress, &mut stats)?;
     }
-    // parse_header enforces the payload-length cap before we trust it.
-    let header = stream::parse_header(buf)?;
-    let total = FRAME_HEADER_LEN + header.payload_len.get() as usize;
-    if buf.len() < total {
-        return Ok(None);
+    loop {
+        let next = match time::timeout(UPSTREAM_IDLE_TIMEOUT, frames.next()).await {
+            Err(_) => bail!("upstream idle for {UPSTREAM_IDLE_TIMEOUT:?}"),
+            Ok(next) => next,
+        };
+        let Some(result) = next else { break };
+        let wire = result.context("read frame")?;
+        forward_wire_frame(wire, &distributor, epoch, &progress, &mut stats)?;
     }
-    Ok(Some(buf.split_to(total).freeze()))
+    stats.report_final(conn.remote_id());
+    Ok(())
 }
 
 /// Per-stream counters (wire format v2: seq is per stream).
@@ -1038,47 +1118,62 @@ mod tests {
 
     #[test]
     fn peel_waits_for_full_header_and_payload() {
+        let mut decoder = WireFrameDecoder;
         let wire = frame_bytes(1, b"hello");
         // Partial header: nothing peeled, bytes retained.
         let mut buf = BytesMut::from(&wire[..FRAME_HEADER_LEN - 1]);
-        assert_eq!(try_peel_frame(&mut buf).unwrap(), None);
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
         assert_eq!(buf.len(), FRAME_HEADER_LEN - 1);
+        assert!(
+            decoder
+                .decode_eof(&mut buf)
+                .unwrap_err()
+                .to_string()
+                .contains("upstream ended within a frame")
+        );
         // Complete header but partial payload: still nothing.
         buf.extend_from_slice(&wire[FRAME_HEADER_LEN - 1..wire.len() - 2]);
-        assert_eq!(try_peel_frame(&mut buf).unwrap(), None);
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
         // Rest of the payload: one frame, buffer drained.
         buf.extend_from_slice(&wire[wire.len() - 2..]);
         assert_eq!(
-            try_peel_frame(&mut buf).unwrap().as_deref(),
+            decoder.decode(&mut buf).unwrap().as_deref(),
             Some(&wire[..])
         );
         assert!(buf.is_empty());
+        assert_eq!(decoder.decode_eof(&mut buf).unwrap(), None);
     }
 
     #[test]
     fn peel_handles_multiple_frames_per_chunk() {
+        let mut decoder = WireFrameDecoder;
         let a = frame_bytes(1, b"aaa");
         let b = frame_bytes(2, b"bb");
         let mut buf = BytesMut::from(&a[..]);
         buf.extend_from_slice(&b);
-        assert_eq!(try_peel_frame(&mut buf).unwrap().as_deref(), Some(&a[..]));
-        assert_eq!(try_peel_frame(&mut buf).unwrap().as_deref(), Some(&b[..]));
-        assert_eq!(try_peel_frame(&mut buf).unwrap(), None);
+        assert_eq!(decoder.decode(&mut buf).unwrap().as_deref(), Some(&a[..]));
+        assert_eq!(decoder.decode(&mut buf).unwrap().as_deref(), Some(&b[..]));
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
     }
 
     #[test]
     fn peel_rejects_oversized_payload_len() {
+        let mut decoder = WireFrameDecoder;
         let mut wire = frame_bytes(1, b"").to_vec();
         wire[16..20].copy_from_slice(&(MAX_FRAME_LEN + 1).to_be_bytes());
         let mut buf = BytesMut::from(&wire[..]);
-        std::assert_matches!(try_peel_frame(&mut buf), Err(FrameError::TooLong { .. }));
+        std::assert_matches!(
+            decoder.decode(&mut buf),
+            Err(WireFrameError::Frame(FrameError::TooLong { .. }))
+        );
     }
 
     #[test]
     fn peeled_frame_decodes_zero_copy() {
+        let mut decoder = WireFrameDecoder;
         let wire = frame_bytes(7, b"payload-bytes");
         let mut buf = BytesMut::from(&wire[..]);
-        let peeled = try_peel_frame(&mut buf).unwrap().unwrap();
+        let peeled = decoder.decode(&mut buf).unwrap().unwrap();
         let expected_ptr = peeled.as_ptr().wrapping_add(FRAME_HEADER_LEN);
         let frame = Frame::decode(peeled).unwrap();
         assert_eq!(frame.seq, 7);
