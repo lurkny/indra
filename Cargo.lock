@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "indra"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adts-reader",
  "anyhow",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "indra-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "iroh-base",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "indra-dashboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "serde",
