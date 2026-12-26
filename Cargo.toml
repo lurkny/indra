@@ -28,6 +28,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "io-std", "io-util", "net"] }
 tokio-util = { version = "0.7", features = ["io"] }
 h264-reader = "0.10"
+mp4-atom = { version = "0.18", features = ["bytes"] }
 srt-tokio = "0.4.4"
 tracing = "0.1"
 tracing-subscriber = "0.3"

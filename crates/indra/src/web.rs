@@ -1041,30 +1041,21 @@ mod tests {
 
     /// Walks a segment's moof and returns (`track_id`, tfdt, duration sum)
     /// per traf.
-    fn traf_timings(seg: &[u8]) -> Vec<(u32, u64, u64)> {
-        use crate::fmp4::test_boxes::{find_box, top_level_boxes};
+    fn traf_timings(mut seg: &[u8]) -> Vec<(u32, u64, u64)> {
+        use mp4_atom::{Decode as _, Moof, Styp};
 
-        let moof = find_box(seg, b"moof").unwrap();
-        top_level_boxes(moof)
+        let _ = Styp::decode(&mut seg).unwrap();
+        let moof = Moof::decode(&mut seg).unwrap();
+        moof.traf
             .into_iter()
-            .filter(|(n, _)| n == b"traf")
-            .map(|(_, r)| {
-                let traf = &moof[r];
-                let tfhd = find_box(traf, b"tfhd").unwrap();
-                let track_id = u32::from_be_bytes(tfhd[4..8].try_into().unwrap());
-                let tfdt = find_box(traf, b"tfdt").unwrap();
-                let base = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
-                let trun = find_box(traf, b"trun").unwrap();
-                let count = u32::from_be_bytes(trun[4..8].try_into().unwrap()) as usize;
-                let start = if trun[3] & 4 != 0 { 16 } else { 12 };
-                let mut sum = 0u64;
-                for i in 0..count {
-                    let offset = start + i * 8;
-                    sum += u64::from(u32::from_be_bytes(
-                        trun[offset..offset + 4].try_into().unwrap(),
-                    ));
-                }
-                (track_id, base, sum)
+            .map(|traf| {
+                let base = traf.tfdt.unwrap().base_media_decode_time;
+                let sum = traf.trun[0]
+                    .samples
+                    .iter()
+                    .map(|sample| u64::from(sample.duration.unwrap()))
+                    .sum();
+                (traf.tfhd.track_id, base, sum)
             })
             .collect()
     }

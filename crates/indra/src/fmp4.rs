@@ -9,6 +9,11 @@
 //! B-frames in the encoder (for example, `x264 -bf 0`).
 
 use bytes::{BufMut, Bytes, BytesMut};
+use mp4_atom::{
+    Atom, Audio, Avc1, Avcc, Dinf, Dref, Encode, Esds, Ftyp, Hdlr, Header, Mdat, Mdhd, Mdia, Mfhd,
+    Minf, Moof, Moov, Mp4a, Mvex, Mvhd, Smhd, Stbl, Stco, Stsd, Styp, Tfdt, Tfhd, Tkhd, Traf, Trak,
+    Trex, Trun, TrunEntry, TrunSamples, Url, Visual, Vmhd, esds,
+};
 
 use crate::annexb;
 
@@ -20,6 +25,9 @@ pub const AUDIO_TRACK_ID: u32 = 2;
 
 const NAL_AUD: u8 = 9;
 const NAL_SLICE_IDR: u8 = 5;
+
+const SYNC_SAMPLE_FLAGS: u32 = 0x0200_0000;
+const NON_SYNC_SAMPLE_FLAGS: u32 = 0x0101_0000;
 
 /// AAC settings for the audio sample entry in the initialization segment.
 #[derive(Debug, Clone, Copy)]
@@ -94,25 +102,61 @@ pub fn init_segment(
             && (1..=usize::from(u16::MAX)).contains(&pps.len()),
         "invalid AVC parameter sets"
     );
-    let valid_field = 1..=u32::from(u16::MAX);
-    anyhow::ensure!(
-        valid_field.contains(&width) && valid_field.contains(&height),
-        "invalid video dimensions"
-    );
-    if let Some(audio) = audio {
-        anyhow::ensure!(
-            valid_field.contains(&audio.sample_rate),
-            "unsupported audio sample rate"
-        );
+    let width = u16::try_from(width)
+        .ok()
+        .filter(|&w| w > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid video dimensions"))?;
+    let height = u16::try_from(height)
+        .ok()
+        .filter(|&h| h > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid video dimensions"))?;
+    let audio_rate = match audio {
+        Some(info) => Some(
+            u16::try_from(info.sample_rate)
+                .ok()
+                .filter(|&r| r > 0)
+                .ok_or_else(|| anyhow::anyhow!("unsupported audio sample rate"))?,
+        ),
+        None => None,
+    };
+
+    let mut trak = Vec::with_capacity(1 + usize::from(audio.is_some()));
+    let mut trex = Vec::with_capacity(1 + usize::from(audio.is_some()));
+
+    trak.push(video_trak(sps, pps, width, height)?);
+    trex.push(default_trex(VIDEO_TRACK_ID));
+    if let (Some(info), Some(sample_rate)) = (audio, audio_rate) {
+        trak.push(audio_trak(info, sample_rate));
+        trex.push(default_trex(AUDIO_TRACK_ID));
     }
-    let mut out = Vec::with_capacity(1024);
-    out.extend(ftyp(b"ftyp", b"iso6", &[b"iso6", b"dash", b"mp41"]));
-    out.extend(bx(b"moov", &moov(sps, pps, width, height, audio)));
-    Ok(Bytes::from(out))
+
+    let ftyp = Ftyp {
+        major_brand: b"iso6".into(),
+        minor_version: 1,
+        compatible_brands: vec![b"iso6".into(), b"dash".into(), b"mp41".into()],
+    };
+    let moov = Moov {
+        mvhd: Mvhd {
+            timescale: 1000,
+            duration: Some(0),
+            rate: 1.into(),
+            volume: 1.into(),
+            next_track_id: 3,
+            ..Default::default()
+        },
+        mvex: Some(Mvex { mehd: None, trex }),
+        trak,
+        ..Default::default()
+    };
+
+    let mut out = BytesMut::with_capacity(1024);
+    ftyp.encode(&mut out)?;
+    moov.encode(&mut out)?;
+    Ok(out.freeze())
 }
 
 /// Writes one fragment directly into the final buffer. The sample offsets
-/// are relative to `moof` and are filled in as each track is written to `mdat`.
+/// are relative to `moof` and are filled in before writing `mdat`.
 ///
 /// # Panics
 ///
@@ -124,411 +168,258 @@ pub fn media_fragment(
     audio: Option<TrackSamples>,
     starts_with_idr: bool,
 ) -> Bytes {
-    // Fixed headers: styp (24), moof (8), mfhd (16), mdat (8).
-    // Each traf has 68 bytes of headers, two u32s per sample, and an
-    // optional first_sample_flags field for a video fragment with an IDR.
-    let track_size = |t: &TrackSamples| {
-        68 + t.samples.len() * 8 + t.samples.iter().map(|(_, s)| s.len()).sum::<usize>()
+    let traf_len = |track: &TrackSamples, first_sync: bool| {
+        let first_flags = first_sync && !track.samples.is_empty();
+        68 + 4 * usize::from(first_flags) + track.samples.len() * 8
     };
-    let size = 56
-        + track_size(&video)
-        + 4 * usize::from(starts_with_idr)
-        + audio.as_ref().map_or(0, track_size);
-    let mut out = Vec::with_capacity(size);
-    out.put_u32(24);
-    out.extend_from_slice(b"stypmsdh");
-    out.put_u32(1); // minor_version
-    out.extend_from_slice(b"msdhmsix");
+    let sample_bytes = |track: &TrackSamples| -> usize {
+        track.samples.iter().map(|(_, sample)| sample.len()).sum()
+    };
 
-    let moof = out.len();
-    out.put_u32(0);
-    out.extend_from_slice(b"moof");
-    out.put_u32(16);
-    out.extend_from_slice(b"mfhd");
-    out.put_u32(0);
-    out.put_u32(sequence_number);
-    let audio = audio.as_ref().map(|a| (a, write_traf(&mut out, a, false)));
-    let video_offset = write_traf(&mut out, &video, starts_with_idr);
-    let mdat = out.len();
-    patch_u32(&mut out, moof, mdat - moof);
+    let audio_traf_len = audio.as_ref().map_or(0, |a| traf_len(a, false));
+    let video_traf_len = traf_len(&video, starts_with_idr);
+    let moof_len = 8 + 16 + audio_traf_len + video_traf_len;
 
-    out.put_u32(0);
-    out.extend_from_slice(b"mdat");
-    let mut write_samples = |track: &TrackSamples, offset| {
-        let relative = out.len() - moof;
-        patch_u32(&mut out, offset, relative);
-        for (_, sample) in track.samples {
+    let audio_bytes = audio.as_ref().map_or(0, sample_bytes);
+    let video_bytes = sample_bytes(&video);
+    let mdat_payload = audio_bytes + video_bytes;
+    assert!(
+        mdat_payload <= u32::MAX as usize - 8,
+        "fragment sizes and offsets must fit in 32 bits"
+    );
+
+    let mut traf = Vec::with_capacity(1 + usize::from(audio.is_some()));
+    if let Some(audio) = &audio {
+        let offset =
+            i32::try_from(moof_len + 8).expect("fragment sizes and offsets must fit in 32 bits");
+        traf.push(build_traf(audio, offset, false));
+    }
+    let video_offset = i32::try_from(moof_len + 8 + audio_bytes)
+        .expect("fragment sizes and offsets must fit in 32 bits");
+    traf.push(build_traf(&video, video_offset, starts_with_idr));
+
+    let total_size = 24 + moof_len + 8 + mdat_payload;
+    let mut out = BytesMut::with_capacity(total_size);
+    Styp {
+        major_brand: b"msdh".into(),
+        minor_version: 1,
+        compatible_brands: vec![b"msdh".into(), b"msix".into()],
+    }
+    .encode(&mut out)
+    .expect("fragment sizes and offsets must fit in 32 bits");
+
+    let moof_start = out.len();
+    Moof {
+        mfhd: Mfhd { sequence_number },
+        traf,
+    }
+    .encode(&mut out)
+    .expect("fragment sizes and offsets must fit in 32 bits");
+    debug_assert_eq!(out.len() - moof_start, moof_len);
+
+    Header {
+        kind: Mdat::KIND,
+        size: Some(mdat_payload),
+    }
+    .encode(&mut out)
+    .expect("fragment sizes and offsets must fit in 32 bits");
+
+    if let Some(audio) = &audio {
+        for (_, sample) in audio.samples {
             out.extend_from_slice(sample);
         }
-    };
-    if let Some((audio, offset)) = audio {
-        write_samples(audio, offset);
     }
-    write_samples(&video, video_offset);
-    let mdat_len = out.len() - mdat;
-    patch_u32(&mut out, mdat, mdat_len);
-    debug_assert_eq!(out.len(), size);
-    Bytes::from(out)
+    for (_, sample) in video.samples {
+        out.extend_from_slice(sample);
+    }
+    debug_assert_eq!(out.len(), total_size);
+    out.freeze()
 }
 
-fn patch_u32(out: &mut [u8], pos: usize, value: usize) {
-    let value = u32::try_from(value).expect("fragment sizes and offsets must fit in 32 bits");
-    out[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
-}
-
-/// Append tfhd + tfdt + trun, returning the position of trun.data_offset.
-fn write_traf(out: &mut Vec<u8>, track: &TrackSamples, starts_with_idr: bool) -> usize {
+fn build_traf(track: &TrackSamples, data_offset: i32, starts_with_idr: bool) -> Traf {
     // All AAC samples are independent. Video samples depend on previous
     // samples unless trun explicitly marks the initial IDR as independent.
-    const SYNC: u32 = 0x0200_0000;
-    const NON_SYNC: u32 = 0x0101_0000;
-    let trun_len = 20 + 4 * u32::from(starts_with_idr) + track.samples.len() as u32 * 8;
-    out.put_u32(8 + 20 + 20 + trun_len);
-    out.extend_from_slice(b"traf");
-
-    out.put_u32(20);
-    out.extend_from_slice(b"tfhd");
-    out.put_u32(0x020020); // default-base-is-moof | default-sample-flags
-    out.put_u32(track.track_id);
-    out.put_u32(if track.track_id == VIDEO_TRACK_ID {
-        NON_SYNC
+    let default_flags = if track.track_id == VIDEO_TRACK_ID {
+        NON_SYNC_SAMPLE_FLAGS
     } else {
-        SYNC
-    });
+        SYNC_SAMPLE_FLAGS
+    };
+    let entries = track
+        .samples
+        .iter()
+        .enumerate()
+        .map(|(index, (duration, sample))| TrunEntry {
+            duration: Some(*duration),
+            size: Some(
+                u32::try_from(sample.len())
+                    .expect("fragment sizes and offsets must fit in 32 bits"),
+            ),
+            flags: (starts_with_idr && index == 0).then_some(SYNC_SAMPLE_FLAGS),
+            cts: None,
+        })
+        .collect();
 
-    out.put_u32(20);
-    out.extend_from_slice(b"tfdt");
-    out.put_u32(1 << 24); // version 1: 64-bit baseMediaDecodeTime
-    out.put_u64(track.base_dts);
-
-    out.put_u32(trun_len);
-    out.extend_from_slice(b"trun");
-    // data-offset | sample-duration | sample-size | optional first-sample-flags
-    out.put_u32(if starts_with_idr { 0x000305 } else { 0x000301 });
-    out.put_u32(track.samples.len() as u32);
-    let offset = out.len();
-    out.put_u32(0);
-    if starts_with_idr {
-        out.put_u32(SYNC);
+    Traf {
+        tfhd: Tfhd {
+            track_id: track.track_id,
+            default_sample_flags: Some(default_flags),
+            default_base_is_moof: true,
+            ..Default::default()
+        },
+        tfdt: Some(Tfdt {
+            base_media_decode_time: track.base_dts,
+        }),
+        trun: vec![Trun {
+            data_offset: Some(data_offset),
+            samples: TrunSamples::Explicit(entries),
+        }],
+        ..Default::default()
     }
-    for (duration, sample) in track.samples {
-        out.put_u32(*duration);
-        out.put_u32(sample.len() as u32);
+}
+
+fn video_trak(sps: &[u8], pps: &[u8], width: u16, height: u16) -> anyhow::Result<Trak> {
+    Ok(Trak {
+        tkhd: Tkhd {
+            track_id: VIDEO_TRACK_ID,
+            duration: Some(0),
+            enabled: true,
+            in_movie: true,
+            width: width.into(),
+            height: height.into(),
+            ..Default::default()
+        },
+        mdia: Mdia {
+            mdhd: Mdhd {
+                timescale: TIMESCALE,
+                duration: Some(0),
+                language: "und".into(),
+                ..Default::default()
+            },
+            hdlr: Hdlr {
+                handler: b"vide".into(),
+                name: "VideoHandler".into(),
+            },
+            minf: Minf {
+                vmhd: Some(Vmhd::default()),
+                dinf: self_contained_dinf(),
+                stbl: empty_stbl(
+                    Avc1 {
+                        visual: Visual {
+                            data_reference_index: 1,
+                            width,
+                            height,
+                            ..Default::default()
+                        },
+                        avcc: Avcc::new(sps, pps)?,
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+fn audio_trak(info: AudioTrackInfo, sample_rate: u16) -> Trak {
+    Trak {
+        tkhd: Tkhd {
+            track_id: AUDIO_TRACK_ID,
+            duration: Some(0),
+            enabled: true,
+            in_movie: true,
+            volume: 1.into(),
+            ..Default::default()
+        },
+        mdia: Mdia {
+            mdhd: Mdhd {
+                timescale: info.sample_rate,
+                duration: Some(0),
+                language: "und".into(),
+                ..Default::default()
+            },
+            hdlr: Hdlr {
+                handler: b"soun".into(),
+                name: "SoundHandler".into(),
+            },
+            minf: Minf {
+                smhd: Some(Smhd::default()),
+                dinf: self_contained_dinf(),
+                stbl: empty_stbl(
+                    Mp4a {
+                        audio: Audio {
+                            data_reference_index: 1,
+                            channel_count: u16::from(info.channels),
+                            sample_size: 16,
+                            sample_rate: sample_rate.into(),
+                        },
+                        esds: Esds {
+                            es_desc: esds::EsDescriptor {
+                                es_id: 2,
+                                dec_config: esds::DecoderConfig {
+                                    object_type_indication: 0x40,
+                                    stream_type: 0x05,
+                                    dec_specific: Some(esds::DecoderSpecific {
+                                        raw: info.asc.to_vec(),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                                sl_config: esds::SLConfig::default(),
+                                ..Default::default()
+                            },
+                        },
+                        btrt: None,
+                        taic: None,
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
     }
-    offset
 }
 
-fn moov(sps: &[u8], pps: &[u8], width: u32, height: u32, audio: Option<AudioTrackInfo>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend(bx(b"mvhd", &mvhd()));
-    out.extend(bx(b"trak", &video_trak(sps, pps, width, height)));
-    if let Some(audio) = audio {
-        out.extend(bx(b"trak", &audio_trak(audio)));
+fn self_contained_dinf() -> Dinf {
+    Dinf {
+        dref: Dref {
+            entries: vec![Url::default().into()],
+        },
     }
-    let mut mvex = Vec::new();
-    mvex.extend(bx(b"trex", &trex(VIDEO_TRACK_ID)));
-    if audio.is_some() {
-        mvex.extend(bx(b"trex", &trex(AUDIO_TRACK_ID)));
-    }
-    out.extend(bx(b"mvex", &mvex));
-    out
-}
-
-fn mvhd() -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
-    body.extend_from_slice(&1000u32.to_be_bytes()); // timescale
-    body.extend_from_slice(&0u32.to_be_bytes()); // duration (live: 0)
-    body.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
-    body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-    body.extend_from_slice(&[0; 10]); // reserved
-    body.extend(matrix());
-    body.extend_from_slice(&[0; 24]); // pre_defined
-    body.extend_from_slice(&3u32.to_be_bytes()); // next_track_ID
-    full(0, 0, &body)
-}
-
-fn video_trak(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend(bx(b"tkhd", &tkhd(VIDEO_TRACK_ID, width, height, 0)));
-    out.extend(bx(b"mdia", &video_mdia(sps, pps, width, height)));
-    out
-}
-
-fn audio_trak(info: AudioTrackInfo) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend(bx(b"tkhd", &tkhd(AUDIO_TRACK_ID, 0, 0, 0x0100)));
-    out.extend(bx(b"mdia", &audio_mdia(info)));
-    out
-}
-
-fn tkhd(track_id: u32, width: u32, height: u32, volume: u16) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
-    body.extend_from_slice(&track_id.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    body.extend_from_slice(&0u32.to_be_bytes()); // duration
-    body.extend_from_slice(&[0; 8]); // reserved
-    body.extend_from_slice(&[0; 4]); // layer + alternate_group
-    body.extend_from_slice(&volume.to_be_bytes());
-    body.extend_from_slice(&[0; 2]); // reserved
-    body.extend(matrix());
-    body.extend_from_slice(&(width << 16).to_be_bytes());
-    body.extend_from_slice(&(height << 16).to_be_bytes());
-    full(0, 0x000003, &body) // track_enabled | track_in_movie
-}
-
-fn mdhd(timescale: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
-    body.extend_from_slice(&timescale.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes()); // duration
-    body.extend_from_slice(&0x55c4u16.to_be_bytes()); // language "und"
-    body.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-    full(0, 0, &body)
-}
-
-fn hdlr(kind: &[u8; 4], name: &[u8]) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
-    body.extend_from_slice(kind);
-    body.extend_from_slice(&[0; 12]); // reserved
-    body.extend_from_slice(name);
-    full(0, 0, &body)
-}
-
-fn dinf() -> Vec<u8> {
-    let url = bx(b"url ", &full(0, 1, &[])); // self-contained
-    let mut dref = Vec::new();
-    dref.extend_from_slice(&1u32.to_be_bytes()); // entry_count
-    dref.extend(url);
-    bx(b"dinf", &bx(b"dref", &full(0, 0, &dref)))
 }
 
 /// Each track has one sample description. The other tables are empty
 /// because the fragments carry sample timing and sizes.
-fn sample_table(codec: &[u8; 4], entry: &[u8]) -> Vec<u8> {
-    let mut stsd = Vec::new();
-    stsd.put_u32(1); // entry_count
-    stsd.extend(bx(codec, entry));
-
-    let mut stbl = bx(b"stsd", &full(0, 0, &stsd));
-    stbl.extend(bx(b"stts", &full(0, 0, &[0; 4])));
-    stbl.extend(bx(b"stsc", &full(0, 0, &[0; 4])));
-    stbl.extend(bx(b"stsz", &full(0, 0, &[0; 8]))); // sample_size and sample_count
-    stbl.extend(bx(b"stco", &full(0, 0, &[0; 4])));
-    bx(b"stbl", &stbl)
-}
-
-fn video_mdia(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend(bx(b"mdhd", &mdhd(TIMESCALE)));
-    out.extend(bx(b"hdlr", &hdlr(b"vide", b"VideoHandler\0")));
-
-    let mut minf = bx(b"vmhd", &full(0, 1, &[0; 8])); // graphicsmode + opcolor
-    minf.extend(dinf());
-    minf.extend(sample_table(b"avc1", &avc1(sps, pps, width, height)));
-
-    out.extend(bx(b"minf", &minf));
-    out
-}
-
-fn audio_mdia(info: AudioTrackInfo) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend(bx(b"mdhd", &mdhd(info.sample_rate)));
-    out.extend(bx(b"hdlr", &hdlr(b"soun", b"SoundHandler\0")));
-
-    let mut minf = bx(b"smhd", &full(0, 0, &[0; 4])); // balance + reserved
-    minf.extend(dinf());
-    minf.extend(sample_table(b"mp4a", &mp4a(info)));
-
-    out.extend(bx(b"minf", &minf));
-    out
-}
-
-fn avc1(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0; 6]); // reserved
-    out.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    out.extend_from_slice(&[0; 16]); // pre_defined + reserved
-    out.extend_from_slice(&(width as u16).to_be_bytes());
-    out.extend_from_slice(&(height as u16).to_be_bytes());
-    out.extend_from_slice(&0x00480000u32.to_be_bytes()); // horizresolution 72dpi
-    out.extend_from_slice(&0x00480000u32.to_be_bytes()); // vertresolution 72dpi
-    out.extend_from_slice(&[0; 4]); // reserved
-    out.extend_from_slice(&1u16.to_be_bytes()); // frame_count
-    out.extend_from_slice(&[0; 32]); // compressorname
-    out.extend_from_slice(&0x0018u16.to_be_bytes()); // depth 24
-    out.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined
-    out.extend(bx(b"avcC", &avcc(sps, pps)));
-    out
-}
-
-/// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 §5.2.4.1), 4-byte NAL
-/// length mode matching [`AvccBuffer::convert`].
-fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(1); // configurationVersion
-    out.extend_from_slice(&sps[1..4]); // profile, compatibility, level
-    out.push(0xfc | 3); // lengthSizeMinusOne = 3 (4-byte lengths)
-    out.push(0xe0 | 1); // numOfSequenceParameterSets = 1
-    out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-    out.extend_from_slice(sps);
-    out.push(1); // numOfPictureParameterSets
-    out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-    out.extend_from_slice(pps);
-    out
-}
-
-/// mp4a sample entry (ISO/IEC 14496-14) with an esds carrying the
-/// `AudioSpecificConfig`.
-fn mp4a(info: AudioTrackInfo) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0; 6]); // reserved
-    out.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    out.extend_from_slice(&[0; 8]); // version + revision + vendor
-    out.extend_from_slice(&u16::from(info.channels).to_be_bytes());
-    out.extend_from_slice(&16u16.to_be_bytes()); // samplesize
-    out.extend_from_slice(&[0; 4]); // pre_defined + reserved
-    out.extend_from_slice(&(info.sample_rate << 16).to_be_bytes()); // 16.16 fixed
-    out.extend(bx(b"esds", &esds(info.asc)));
-    out
-}
-
-/// `ESDescriptor` for MPEG-4 AAC carrying the `AudioSpecificConfig`.
-fn esds(asc: &[u8]) -> Vec<u8> {
-    let dec_specific = descriptor(0x05, asc);
-    let mut dec_config_body = vec![
-        0x40, // objectTypeIndication: MPEG-4 AAC
-        0x15, // streamType: audio (0x05 << 2), reserved bit set
-        0, 0, 0, // bufferSizeDB
-    ];
-    dec_config_body.extend_from_slice(&0u32.to_be_bytes()); // maxBitrate
-    dec_config_body.extend_from_slice(&0u32.to_be_bytes()); // avgBitrate
-    dec_config_body.extend(dec_specific);
-    let dec_config = descriptor(0x04, &dec_config_body);
-    let sl_config = descriptor(0x06, &[0x02]);
-
-    let mut es_body = vec![0, 2, 0]; // ES_ID = 2, flags = 0
-    es_body.extend(dec_config);
-    es_body.extend(sl_config);
-    let es = descriptor(0x03, &es_body);
-    full(0, 0, &es)
-}
-
-/// MPEG-4 descriptor: tag + length (short form, or 4-byte extended form)
-/// + body.
-fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    if body.len() < 0x80 {
-        out.push(body.len() as u8);
-    } else {
-        out.extend_from_slice(&[
-            0x83,
-            (body.len() >> 16) as u8,
-            (body.len() >> 8) as u8,
-            body.len() as u8,
-        ]);
+fn empty_stbl(codec: mp4_atom::Codec) -> Stbl {
+    Stbl {
+        stsd: Stsd {
+            codecs: vec![codec],
+        },
+        stco: Some(Stco::default()),
+        ..Default::default()
     }
-    out.extend_from_slice(body);
-    out
 }
 
-fn trex(track_id: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&track_id.to_be_bytes());
-    body.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index
-    body.extend_from_slice(&0u32.to_be_bytes()); // default_sample_duration
-    body.extend_from_slice(&0u32.to_be_bytes()); // default_sample_size
-    body.extend_from_slice(&0u32.to_be_bytes()); // default_sample_flags
-    full(0, 0, &body)
-}
-
-fn matrix() -> Vec<u8> {
-    let mut m = Vec::with_capacity(36);
-    for value in [0x00010000u32, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] {
-        m.extend_from_slice(&value.to_be_bytes());
-    }
-    m
-}
-
-/// Box header + body: `size u32 | name | body`.
-fn bx(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
-    out.extend_from_slice(name);
-    out.extend_from_slice(body);
-    out
-}
-
-/// `FullBox` header (version + 24-bit flags) + body content.
-fn full(version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.push(version);
-    out.extend_from_slice(&flags.to_be_bytes()[1..]);
-    out.extend_from_slice(body);
-    out
-}
-
-fn ftyp(name: &[u8; 4], major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(major);
-    body.extend_from_slice(&1u32.to_be_bytes()); // minor_version
-    for brand in compatible {
-        body.extend_from_slice(*brand);
-    }
-    bx(name, &body)
-}
-
-#[cfg(test)]
-pub(crate) mod test_boxes {
-    pub(crate) fn top_level_boxes(data: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while pos + 8 <= data.len() {
-            let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-            assert!(size >= 8 && pos + size <= data.len(), "bad box at {pos}");
-            let name: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
-            out.push((name, pos + 8..pos + size));
-            pos += size;
-        }
-        assert_eq!(pos, data.len(), "trailing bytes after boxes");
-        out
-    }
-
-    pub(crate) fn find_box<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-        top_level_boxes(data)
-            .into_iter()
-            .find(|(n, _)| *n == *name)
-            .map(|(_, r)| &data[r])
+fn default_trex(track_id: u32) -> Trex {
+    Trex {
+        track_id,
+        default_sample_description_index: 1,
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_boxes::{find_box, top_level_boxes};
+    use mp4_atom::Decode as _;
+
     use super::*;
     use crate::annexb::fixtures::{PPS, SPS};
 
     const ASC: &[u8] = &[0x11, 0x90]; // AAC LC, 48 kHz, stereo
-
-    fn trak_by_id(moov: &[u8], track_id: u32) -> Option<&[u8]> {
-        for (name, range) in top_level_boxes(moov) {
-            if &name != b"trak" {
-                continue;
-            }
-            let trak = &moov[range];
-            if let Some(tkhd) = find_box(trak, b"tkhd")
-                && u32::from_be_bytes(tkhd[12..16].try_into().unwrap()) == track_id
-            {
-                return Some(trak);
-            }
-        }
-        None
-    }
 
     #[test]
     fn avcc_conversion_strips_start_codes_and_aud() {
@@ -572,42 +463,30 @@ mod tests {
     #[test]
     fn init_segment_video_only_structure() {
         let init = init_segment(SPS, PPS, 320, 240, None).unwrap();
-        let names: Vec<[u8; 4]> = top_level_boxes(&init).iter().map(|b| b.0).collect();
-        assert_eq!(names, [*b"ftyp", *b"moov"]);
+        let mut cursor = init.as_ref();
+        let ftyp = Ftyp::decode(&mut cursor).unwrap();
+        assert_eq!(ftyp.major_brand, b"iso6".into());
+        let moov = Moov::decode(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
 
-        // Walk into moov/trak/mdia/minf/stbl/stsd to find the avcC.
-        let moov = find_box(&init, b"moov").unwrap();
-        let trak = trak_by_id(moov, VIDEO_TRACK_ID).unwrap();
-        let mdia = find_box(trak, b"mdia").unwrap();
-        let minf = find_box(mdia, b"minf").unwrap();
-        let stbl = find_box(minf, b"stbl").unwrap();
-        let stsd = find_box(stbl, b"stsd").unwrap();
-        // stsd body: fullbox header (4) + entry_count (4), then the avc1 box.
-        let avc1 = find_box(&stsd[8..], b"avc1").unwrap();
-        // avc1 sample entry is 78 bytes of fixed fields, then avcC.
-        let avcc = find_box(&avc1[78..], b"avcC").unwrap();
+        assert_eq!(moov.trak.len(), 1);
+        let trak = &moov.trak[0];
+        assert_eq!(trak.tkhd.track_id, VIDEO_TRACK_ID);
+        let mp4_atom::Codec::Avc1(avc1) = &trak.mdia.minf.stbl.stsd.codecs[0] else {
+            panic!("expected avc1 sample entry");
+        };
+        assert_eq!((avc1.visual.width, avc1.visual.height), (320, 240));
+        assert_eq!(avc1.avcc.configuration_version, 1);
+        assert_eq!(avc1.avcc.avc_profile_indication, SPS[1]);
+        assert_eq!(avc1.avcc.profile_compatibility, SPS[2]);
+        assert_eq!(avc1.avcc.avc_level_indication, SPS[3]);
+        assert_eq!(avc1.avcc.length_size, 4);
+        assert_eq!(avc1.avcc.sequence_parameter_sets, vec![SPS.to_vec()]);
+        assert_eq!(avc1.avcc.picture_parameter_sets, vec![PPS.to_vec()]);
 
-        assert_eq!(avcc[0], 1); // configurationVersion
-        assert_eq!(&avcc[1..4], &SPS[1..4]); // profile/compat/level from SPS
-        assert_eq!(avcc[4] & 3, 3); // 4-byte NAL lengths
-        assert_eq!(avcc[5] & 0x1f, 1); // one SPS
-        let sps_len = u16::from_be_bytes(avcc[6..8].try_into().unwrap()) as usize;
-        assert_eq!(&avcc[8..8 + sps_len], SPS);
-        let pps_off = 8 + sps_len;
-        assert_eq!(avcc[pps_off], 1); // one PPS
-        let pps_len =
-            u16::from_be_bytes(avcc[pps_off + 1..pps_off + 3].try_into().unwrap()) as usize;
-        assert_eq!(&avcc[pps_off + 3..pps_off + 3 + pps_len], PPS);
-
-        // Dimensions land in the avc1 entry (offsets 24..28 within the entry).
-        let w = u16::from_be_bytes(avc1[24..26].try_into().unwrap());
-        let h = u16::from_be_bytes(avc1[26..28].try_into().unwrap());
-        assert_eq!((w, h), (320, 240));
-
-        // Video-only: exactly one trak, one trex.
-        assert!(trak_by_id(moov, AUDIO_TRACK_ID).is_none());
-        let mvex = find_box(moov, b"mvex").unwrap();
-        assert_eq!(top_level_boxes(mvex).len(), 1);
+        let mvex = moov.mvex.unwrap();
+        assert_eq!(mvex.trex.len(), 1);
+        assert_eq!(mvex.trex[0].track_id, VIDEO_TRACK_ID);
     }
 
     #[test]
@@ -624,32 +503,30 @@ mod tests {
             }),
         )
         .unwrap();
-        let moov = find_box(&init, b"moov").unwrap();
-        let trak = trak_by_id(moov, AUDIO_TRACK_ID).unwrap();
-        let mdia = find_box(trak, b"mdia").unwrap();
-        // Audio uses its native sample rate, avoiding per-frame rounding.
-        let mdhd = find_box(mdia, b"mdhd").unwrap();
-        assert_eq!(u32::from_be_bytes(mdhd[12..16].try_into().unwrap()), 48_000);
-        let minf = find_box(mdia, b"minf").unwrap();
-        assert!(find_box(minf, b"smhd").is_some());
-        let stbl = find_box(minf, b"stbl").unwrap();
-        let stsd = find_box(stbl, b"stsd").unwrap();
-        let mp4a = find_box(&stsd[8..], b"mp4a").unwrap();
-        // channelcount / samplesize / samplerate in the mp4a entry.
-        assert_eq!(u16::from_be_bytes(mp4a[16..18].try_into().unwrap()), 2);
-        assert_eq!(u16::from_be_bytes(mp4a[18..20].try_into().unwrap()), 16);
-        assert_eq!(
-            u32::from_be_bytes(mp4a[24..28].try_into().unwrap()),
-            48_000 << 16
-        );
-        // esds with the AudioSpecificConfig inside.
-        let esds = find_box(&mp4a[28..], b"esds").unwrap();
-        let pos = esds.windows(ASC.len()).position(|w| w == ASC);
-        assert!(pos.is_some(), "ASC not found in esds");
+        let mut cursor = init.as_ref();
+        let _ = Ftyp::decode(&mut cursor).unwrap();
+        let moov = Moov::decode(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
 
-        // mvex has a trex per track.
-        let mvex = find_box(moov, b"mvex").unwrap();
-        assert_eq!(top_level_boxes(mvex).len(), 2);
+        let trak = moov
+            .trak
+            .iter()
+            .find(|t| t.tkhd.track_id == AUDIO_TRACK_ID)
+            .unwrap();
+        // Audio uses its native sample rate, avoiding per-frame rounding.
+        assert_eq!(trak.mdia.mdhd.timescale, 48_000);
+        assert!(trak.mdia.minf.smhd.is_some());
+        let mp4_atom::Codec::Mp4a(mp4a) = &trak.mdia.minf.stbl.stsd.codecs[0] else {
+            panic!("expected mp4a sample entry");
+        };
+        assert_eq!(mp4a.audio.channel_count, 2);
+        assert_eq!(mp4a.audio.sample_size, 16);
+        assert_eq!(mp4a.audio.sample_rate.integer(), 48_000);
+        let specific = mp4a.esds.es_desc.dec_config.dec_specific.as_ref().unwrap();
+        assert_eq!(specific.raw, ASC);
+
+        let mvex = moov.mvex.unwrap();
+        assert_eq!(mvex.trex.len(), 2);
     }
 
     #[test]
@@ -677,53 +554,67 @@ mod tests {
             true,
         );
 
-        let names: Vec<[u8; 4]> = top_level_boxes(&seg).iter().map(|b| b.0).collect();
-        assert_eq!(names, [*b"styp", *b"moof", *b"mdat"]);
+        let mut cursor = seg.as_ref();
+        let styp = Styp::decode(&mut cursor).unwrap();
+        assert_eq!(styp.major_brand, b"msdh".into());
+        let before_moof = cursor.len();
+        let moof = Moof::decode(&mut cursor).unwrap();
+        let moof_wire_len = before_moof - cursor.len();
+        let mdat = Mdat::decode(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
 
-        let moof = find_box(&seg, b"moof").unwrap();
-        let trafs: Vec<std::ops::Range<usize>> = top_level_boxes(moof)
-            .into_iter()
-            .filter(|(n, _)| n == b"traf")
-            .map(|(_, r)| r)
-            .collect();
-        assert_eq!(trafs.len(), 2);
+        assert_eq!(moof.mfhd.sequence_number, 7);
+        assert_eq!(moof.traf.len(), 2);
 
         let audio_total: usize = audio_samples.iter().map(|(_, s)| s.len()).sum();
-        for (i, range) in trafs.iter().enumerate() {
-            let traf = &moof[range.clone()];
-            let tfhd = find_box(traf, b"tfhd").unwrap();
-            let track_id = u32::from_be_bytes(tfhd[4..8].try_into().unwrap());
-            let trun = find_box(traf, b"trun").unwrap();
-            let count = u32::from_be_bytes(trun[4..8].try_into().unwrap()) as usize;
-            let data_offset = u32::from_be_bytes(trun[8..12].try_into().unwrap()) as usize;
-            let tfdt = find_box(traf, b"tfdt").unwrap();
-            let base_dts = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
-            if i == 0 {
-                // Audio traf first, pointing at mdat start.
-                assert_eq!(track_id, AUDIO_TRACK_ID);
-                assert_eq!(&tfhd[8..12], &0x0200_0000u32.to_be_bytes());
-                assert_eq!(&trun[..4], &0x000301u32.to_be_bytes());
-                assert_eq!(count, 2);
-                assert_eq!(base_dts, 999);
-                assert_eq!(data_offset, moof.len() + 8 + 8);
-            } else {
-                // Video traf, pointing past the audio samples.
-                assert_eq!(track_id, VIDEO_TRACK_ID);
-                assert_eq!(&tfhd[8..12], &0x0101_0000u32.to_be_bytes());
-                assert_eq!(&trun[..4], &0x000305u32.to_be_bytes());
-                assert_eq!(&trun[12..16], &0x0200_0000u32.to_be_bytes());
-                assert_eq!(count, 2);
-                assert_eq!(base_dts, 123_456);
-                assert_eq!(data_offset, moof.len() + 8 + 8 + audio_total);
-            }
-        }
+
+        // Audio traf first, pointing at mdat payload start (moof_wire_len + 8-byte mdat header).
+        let audio_traf = &moof.traf[0];
+        assert_eq!(audio_traf.tfhd.track_id, AUDIO_TRACK_ID);
+        assert!(audio_traf.tfhd.default_base_is_moof);
+        assert_eq!(
+            audio_traf.tfhd.default_sample_flags,
+            Some(SYNC_SAMPLE_FLAGS)
+        );
+        assert_eq!(
+            audio_traf.tfdt.as_ref().unwrap().base_media_decode_time,
+            999
+        );
+        let audio_trun = &audio_traf.trun[0];
+        assert_eq!(audio_trun.data_offset, Some((moof_wire_len + 8) as i32));
+        let audio_entries: Vec<_> = audio_trun.samples.iter().collect();
+        assert_eq!(audio_entries.len(), 2);
+        assert!(audio_entries.iter().all(|e| e.flags.is_none()));
+
+        // Video traf, pointing past the audio samples.
+        let video_traf = &moof.traf[1];
+        assert_eq!(video_traf.tfhd.track_id, VIDEO_TRACK_ID);
+        assert!(video_traf.tfhd.default_base_is_moof);
+        assert_eq!(
+            video_traf.tfhd.default_sample_flags,
+            Some(NON_SYNC_SAMPLE_FLAGS)
+        );
+        assert_eq!(
+            video_traf.tfdt.as_ref().unwrap().base_media_decode_time,
+            123_456
+        );
+        let video_trun = &video_traf.trun[0];
+        assert_eq!(
+            video_trun.data_offset,
+            Some((moof_wire_len + 8 + audio_total) as i32)
+        );
+        let video_entries: Vec<_> = video_trun.samples.iter().collect();
+        assert_eq!(video_entries.len(), 2);
+        assert_eq!(video_entries[0].flags, Some(SYNC_SAMPLE_FLAGS));
+        assert_eq!(video_entries[1].flags, None);
 
         // mdat: audio samples first, then video samples.
-        let mdat = find_box(&seg, b"mdat").unwrap();
-        assert_eq!(&mdat[..2], &audio_samples[0].1[..]);
-        let video_start = audio_total;
-        assert_eq!(&mdat[video_start..video_start + 7], &video_samples[0].1[..]);
-        assert_eq!(mdat.len(), audio_total + 7 + 6);
+        assert_eq!(&mdat.data[..2], &audio_samples[0].1[..]);
+        assert_eq!(
+            &mdat.data[audio_total..audio_total + 7],
+            &video_samples[0].1[..]
+        );
+        assert_eq!(mdat.data.len(), audio_total + 7 + 6);
     }
 
     #[test]
@@ -739,18 +630,14 @@ mod tests {
             None,
             true,
         );
-        let moof = find_box(&seg, b"moof").unwrap();
-        let trafs: Vec<_> = top_level_boxes(moof)
-            .into_iter()
-            .filter(|(n, _)| n == b"traf")
-            .collect();
-        assert_eq!(trafs.len(), 1);
-        let trun = find_box(&moof[trafs[0].1.clone()], b"trun").unwrap();
-        assert_eq!(u32::from_be_bytes(trun[4..8].try_into().unwrap()), 1);
-        assert_eq!(
-            u32::from_be_bytes(trun[16..20].try_into().unwrap()),
-            3000 // per-sample duration
-        );
+        let mut cursor = seg.as_ref();
+        let _ = Styp::decode(&mut cursor).unwrap();
+        let moof = Moof::decode(&mut cursor).unwrap();
+        assert_eq!(moof.traf.len(), 1);
+        let entries: Vec<_> = moof.traf[0].trun[0].samples.iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].duration, Some(3000));
+        assert_eq!(entries[0].flags, Some(SYNC_SAMPLE_FLAGS));
     }
 
     #[test]
@@ -766,16 +653,23 @@ mod tests {
             None,
             false,
         );
-        let moof = find_box(&fragment, b"moof").unwrap();
-        let traf = find_box(moof, b"traf").unwrap();
-        let tfhd = find_box(traf, b"tfhd").unwrap();
-        assert_eq!(&tfhd[..4], &0x020020u32.to_be_bytes());
-        assert_eq!(&tfhd[8..12], &0x0101_0000u32.to_be_bytes());
-        let trun = find_box(traf, b"trun").unwrap();
-        assert_eq!(&trun[..4], &0x000301u32.to_be_bytes());
-        assert_eq!(&trun[12..16], &3000u32.to_be_bytes());
-        let offset = u32::from_be_bytes(trun[8..12].try_into().unwrap()) as usize;
-        assert_eq!(offset, moof.len() + 16);
-        assert_eq!(find_box(&fragment, b"mdat").unwrap(), &samples[0].1[..]);
+        let mut cursor = fragment.as_ref();
+        let _ = Styp::decode(&mut cursor).unwrap();
+        let before_moof = cursor.len();
+        let moof = Moof::decode(&mut cursor).unwrap();
+        let moof_wire_len = before_moof - cursor.len();
+        let mdat = Mdat::decode(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
+
+        let traf = &moof.traf[0];
+        assert!(traf.tfhd.default_base_is_moof);
+        assert_eq!(traf.tfhd.default_sample_flags, Some(NON_SYNC_SAMPLE_FLAGS));
+        let trun = &traf.trun[0];
+        assert_eq!(trun.data_offset, Some((moof_wire_len + 8) as i32));
+        let entries: Vec<_> = trun.samples.iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].duration, Some(3000));
+        assert_eq!(entries[0].flags, None);
+        assert_eq!(mdat.data, samples[0].1);
     }
 }
