@@ -14,6 +14,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
+use h264_reader::nal::sps::{Profile, SeqParameterSet};
+use h264_reader::nal::{NalHeader, UnitType};
+use h264_reader::rbsp::{BitReader, ByteReader};
 use tracing::info;
 
 use indra_core::stream::{Codec, Frame, MAX_FRAME_LEN, Stream, StreamHeader};
@@ -21,11 +24,8 @@ use indra_core::stream::{Codec, Frame, MAX_FRAME_LEN, Stream, StreamHeader};
 use crate::source::FrameSource;
 
 // NAL unit types (H.264 §7.4.1).
-const NAL_SLICE_NON_IDR: u8 = 1;
-const NAL_SLICE_IDR: u8 = 5;
 pub(crate) const NAL_SPS: u8 = 7;
 pub(crate) const NAL_PPS: u8 = 8;
-const NAL_AUD: u8 = 9;
 
 /// An H.264 Annex B file parsed into access units.
 struct ParsedStream {
@@ -58,9 +58,13 @@ fn parse_annexb(data: &[u8]) -> ParsedStream {
     let mut pps = Vec::new();
     for (_, range) in nal_ranges(data) {
         let nal = &data[range];
-        match nal.first().map(|header| header & 0x1f) {
-            Some(NAL_SPS) if sps.is_empty() => sps = nal.to_vec(),
-            Some(NAL_PPS) if pps.is_empty() => pps = nal.to_vec(),
+        match nal
+            .first()
+            .and_then(|&header| NalHeader::new(header).ok())
+            .map(NalHeader::nal_unit_type)
+        {
+            Some(UnitType::SeqParameterSet) if sps.is_empty() => sps = nal.to_vec(),
+            Some(UnitType::PicParameterSet) if pps.is_empty() => pps = nal.to_vec(),
             _ => {}
         }
         if !sps.is_empty() && !pps.is_empty() {
@@ -103,10 +107,17 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 }
 
 /// Reads `first_mb_in_slice` (the first `ue(v)` of the slice header) from a
-/// slice NAL. `nal` starts at the NAL header byte. Reads from the EBSP and
-/// skips emulation-prevention bytes on the fly; no RBSP copy.
+/// slice NAL. `nal` starts at the NAL header byte.
 fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
-    EbspBitReader::new(nal.get(1..)?).read_ue()
+    use h264_reader::rbsp::BitRead as _;
+
+    // A 32-bit Exp-Golomb code with emulation-prevention bytes needs at most 13 bytes.
+    let mut prefix = &nal[..nal.len().min(32)];
+    while prefix.ends_with(&[0, 0, 0]) {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    let mut reader = BitReader::new(ByteReader::skipping_h264_header(prefix));
+    reader.read_ue("first_mb_in_slice").ok()
 }
 
 /// A chunk can end in any of these states. Only a picture can emit an AU.
@@ -201,16 +212,27 @@ enum Nal {
 }
 
 impl Nal {
-    /// Wait for the header and, for slices, a complete first_mb_in_slice.
-    fn classify(bytes: &[u8]) -> Option<Self> {
-        Some(match bytes.first()? & 0x1f {
-            NAL_AUD => Self::Delimiter,
-            NAL_SLICE_IDR | NAL_SLICE_NON_IDR => match first_mb_in_slice(bytes)? {
-                0 => Self::FirstSlice,
-                _ => Self::Continuation,
+    /// Wait for the header and, for slices, a complete `first_mb_in_slice`.
+    /// Once the following start code is buffered (`complete`), a malformed or
+    /// truncated NAL cannot receive more bytes and is treated as [`Self::Other`].
+    fn classify(bytes: &[u8], complete: bool) -> Option<Self> {
+        let Some(&first) = bytes.first() else {
+            return complete.then_some(Self::Other);
+        };
+        let Ok(header) = NalHeader::new(first) else {
+            return Some(Self::Other);
+        };
+        match header.nal_unit_type() {
+            UnitType::AccessUnitDelimiter => Some(Self::Delimiter),
+            UnitType::SliceLayerWithoutPartitioningNonIdr
+            | UnitType::SliceLayerWithoutPartitioningIdr => match first_mb_in_slice(bytes) {
+                Some(0) => Some(Self::FirstSlice),
+                Some(_) => Some(Self::Continuation),
+                None if complete => Some(Self::Other),
+                None => None,
             },
-            _ => Self::Other,
-        })
+            _ => Some(Self::Other),
+        }
     }
 }
 
@@ -245,7 +267,9 @@ impl AuSplitter {
         let mut emitted = Vec::new();
 
         while let Some((offset, len)) = find_start_code(&self.buf, self.pending.scan_from()) {
-            let Some(nal) = Nal::classify(&self.buf[offset + len..]) else {
+            let start = offset + len;
+            let end = find_start_code(&self.buf, start).map_or(self.buf.len(), |(next, _)| next);
+            let Some(nal) = Nal::classify(&self.buf[start..end], end < self.buf.len()) else {
                 break;
             };
             self.pending =
@@ -267,102 +291,15 @@ impl AuSplitter {
     }
 }
 
-/// Bit reader that skips emulation-prevention bytes (`00 00 03` → `00 00`)
-/// on the fly, so short fields can be read without an RBSP copy.
-struct EbspBitReader<'a> {
-    ebsp: &'a [u8],
-    byte_pos: usize,
-    /// The byte currently being read, and the next unread bit within it.
-    current: u8,
-    bit_pos: u8,
-    /// Consecutive zero bytes consumed, for emulation-prevention detection.
-    zeros: u8,
-}
-
-impl<'a> EbspBitReader<'a> {
-    fn new(ebsp: &'a [u8]) -> Self {
-        Self {
-            ebsp,
-            byte_pos: 0,
-            current: 0,
-            bit_pos: 0,
-            zeros: 0,
-        }
-    }
-
-    fn read_bit(&mut self) -> Option<u32> {
-        if self.bit_pos == 0 {
-            // Pull the next RBSP byte, skipping emulation-prevention bytes.
-            loop {
-                let &b = self.ebsp.get(self.byte_pos)?;
-                self.byte_pos += 1;
-                if self.zeros >= 2 && b == 3 {
-                    self.zeros = 0;
-                    continue;
-                }
-                self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
-                self.current = b;
-                break;
-            }
-        }
-        let bit = (self.current >> (7 - self.bit_pos)) & 1;
-        self.bit_pos = (self.bit_pos + 1) % 8;
-        Some(u32::from(bit))
-    }
-
-    fn read_bits(&mut self, n: usize) -> Option<u32> {
-        let mut value = 0;
-        for _ in 0..n {
-            value = (value << 1) | self.read_bit()?;
-        }
-        Some(value)
-    }
-
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut leading_zeros = 0;
-        while self.read_bit()? == 0 {
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return None;
-            }
-        }
-        let suffix = self.read_bits(leading_zeros)?;
-        Some((1u32 << leading_zeros) - 1 + suffix)
-    }
-
-    fn read_se(&mut self) -> Option<i32> {
-        let k = i64::from(self.read_ue()?);
-        i32::try_from(if k % 2 == 0 { -k / 2 } else { (k + 1) / 2 }).ok()
-    }
-
-    /// Consumes the scaling lists in a sequence parameter set.
-    fn skip_scaling_lists(&mut self, chroma_format_idc: u32) -> Option<()> {
-        let count = if chroma_format_idc == 3 { 12 } else { 8 };
-        for index in 0..count {
-            if self.read_bit()? == 0 {
-                continue;
-            }
-            let size = if index < 6 { 16 } else { 64 };
-            let mut scale = 8i64;
-            for _ in 0..size {
-                scale = (scale + i64::from(self.read_se()?)).rem_euclid(256);
-                // A zero scale ends the encoded deltas for this list.
-                if scale == 0 {
-                    break;
-                }
-            }
-        }
-        Some(())
-    }
-}
-
-/// Returns `profile_idc` from an SPS NAL. `sps` starts at the NAL header
-/// byte.
-fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
-    if sps.first()? & 0x1f != NAL_SPS {
+fn parse_sps(sps: &[u8]) -> Option<SeqParameterSet> {
+    let header = NalHeader::new(*sps.first()?).ok()?;
+    if header.nal_unit_type() != UnitType::SeqParameterSet {
         return None;
     }
-    sps.get(1).copied()
+    // Strip Annex B trailing_zero_8bits; valid RBSP always ends with a 1 stop bit.
+    let end = sps.iter().rposition(|&b| b != 0)? + 1;
+    let reader = BitReader::new(ByteReader::skipping_h264_header(&sps[..end]));
+    SeqParameterSet::from_bits(reader).ok()
 }
 
 /// Logs a warning if the SPS shows a stream that browsers cannot decode via
@@ -370,103 +307,31 @@ fn sps_profile_idc(sps: &[u8]) -> Option<u8> {
 /// cause is x11grab RGB input encoded by x264 as High 4:4:4 (profile 244).
 /// Fix: `-pix_fmt yuv420p` on the ffmpeg command line.
 pub fn warn_if_browser_incompatible(sps: &[u8]) {
-    match sps_profile_idc(sps) {
-        Some(66 | 77 | 88 | 100) => {}
-        other => tracing::warn!(
-            profile_idc = ?other,
+    let profile = parse_sps(sps).map(|parsed| parsed.profile());
+    if !matches!(
+        profile,
+        Some(
+            Profile::Baseline
+                | Profile::ConstrainedBaseline
+                | Profile::Main
+                | Profile::Extended
+                | Profile::High
+                | Profile::ProgressiveHigh
+                | Profile::ConstrainedHigh
+        )
+    ) {
+        tracing::warn!(
+            ?profile,
             "SPS profile is not 8-bit 4:2:0 — browsers will not decode this \
              stream (ffprobe will). Re-encode with -pix_fmt yuv420p"
-        ),
+        );
     }
 }
 
 /// Parses picture dimensions from an SPS NAL. `sps` starts at the NAL header
 /// byte. Returns `(width, height)` in pixels.
 pub fn parse_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
-    if sps.first()? & 0x1f != NAL_SPS {
-        return None;
-    }
-    let mut r = EbspBitReader::new(&sps[1..]);
-
-    let profile_idc = r.read_bits(8)? as u8;
-    r.read_bits(8)?; // constraint flags
-    r.read_bits(8)?; // level_idc
-    r.read_ue()?; // sps id
-
-    let mut chroma_format_idc = 1u32; // default when not signalled (4:2:0)
-    if matches!(
-        profile_idc,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
-    ) {
-        chroma_format_idc = r.read_ue()?;
-        if chroma_format_idc > 3 {
-            return None;
-        }
-        if chroma_format_idc == 3 {
-            r.read_bit()?; // separate_colour_plane_flag
-        }
-        r.read_ue()?; // bit_depth_luma_minus8
-        r.read_ue()?; // bit_depth_chroma_minus8
-        r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
-        if r.read_bit()? == 1 {
-            r.skip_scaling_lists(chroma_format_idc)?;
-        }
-    }
-
-    r.read_ue()?; // log2_max_frame_num_minus4
-    match r.read_ue()? {
-        // pic_order_cnt_type
-        0 => {
-            r.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
-        }
-        1 => {
-            r.read_bit()?; // delta_pic_order_always_zero_flag
-            r.read_se()?; // offset_for_non_ref_pic
-            r.read_se()?; // offset_for_top_to_bottom_field
-            let n = r.read_ue()?;
-            for _ in 0..n {
-                r.read_se()?; // offset_for_ref_frame[i]
-            }
-        }
-        _ => {}
-    }
-    r.read_ue()?; // max_num_ref_frames
-    r.read_bit()?; // gaps_in_frame_num_value_allowed_flag
-
-    let width_mbs = r.read_ue()?.checked_add(1)?;
-    let height_map_units = r.read_ue()?.checked_add(1)?;
-    let frame_mbs_only = r.read_bit()?;
-    if frame_mbs_only == 0 {
-        r.read_bit()?; // mb_adaptive_frame_field_flag
-    }
-    r.read_bit()?; // direct_8x8_inference_flag
-
-    let mut crop = [0u32; 4];
-    if r.read_bit()? == 1 {
-        for c in &mut crop {
-            *c = r.read_ue()?;
-        }
-    }
-
-    // Crop units (H.264 §7.4.2.1.1, 4:2:0 unless signaled otherwise).
-    let (sub_width_c, sub_height_c) = match chroma_format_idc {
-        0 => (1, 1), // monochrome
-        1 => (2, 2), // 4:2:0
-        2 => (2, 1), // 4:2:2
-        _ => (1, 1), // 4:4:4
-    };
-    let frame_height_factor = 2 - frame_mbs_only;
-    let crop_unit_x = sub_width_c;
-    let crop_unit_y = sub_height_c * frame_height_factor;
-
-    let width = width_mbs
-        .checked_mul(16)?
-        .checked_sub(crop[0].checked_add(crop[1])?.checked_mul(crop_unit_x)?)?;
-    let height = height_map_units
-        .checked_mul(16)?
-        .checked_mul(frame_height_factor)?
-        .checked_sub(crop[2].checked_add(crop[3])?.checked_mul(crop_unit_y)?)?;
-    Some((width, height))
+    parse_sps(sps)?.pixel_dimensions().ok()
 }
 
 /// Serves an H.264 Annex B file as a live source: one [`Frame`] per access
@@ -570,6 +435,10 @@ mod tests {
     use super::fixtures::SPS;
     use super::*;
 
+    const NAL_SLICE_NON_IDR: u8 = 1;
+    const NAL_SLICE_IDR: u8 = 5;
+    const NAL_AUD: u8 = 9;
+
     fn nal(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
         let mut v = vec![0x00, 0x00, 0x00, 0x01, nal_type];
         v.extend_from_slice(rbsp);
@@ -611,20 +480,19 @@ mod tests {
     }
 
     #[test]
-    fn bit_reader_skips_emulation_prevention_bytes() {
-        let mut reader = EbspBitReader::new(&[0, 0, 3, 0, 1]);
-        for expected in [0, 0, 0, 1] {
-            assert_eq!(reader.read_bits(8), Some(expected));
-        }
-        assert_eq!(reader.read_bit(), None);
+    fn slice_reader_skips_emulation_prevention_bytes() {
+        // 23 leading zeros (00 00 03 01) followed by 23 zero suffix bits (00 00 03 00).
+        assert_eq!(
+            first_mb_in_slice(&[NAL_SLICE_NON_IDR, 0, 0, 3, 1, 0, 0, 3, 0]),
+            Some((1 << 23) - 1)
+        );
     }
 
     #[test]
-    fn zero_scale_ends_the_current_scaling_list() {
-        // First list present, delta -8, seven absent lists, then the next SPS field.
-        let mut reader = EbspBitReader::new(&[0b1000_0100, 0b0100_0000, 0b0100_0000]);
-        assert_eq!(reader.skip_scaling_lists(1), Some(()));
-        assert_eq!(reader.read_bit(), Some(1));
+    fn sps_dimensions_accept_trailing_annexb_zeros() {
+        let mut padded = SPS.to_vec();
+        padded.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(parse_sps_dimensions(&padded), Some((320, 240)));
     }
 
     #[test]
@@ -865,7 +733,7 @@ mod tests {
 
     #[test]
     fn truncated_golomb_is_rejected() {
-        assert_eq!(EbspBitReader::new(&[0x01]).read_ue(), None);
+        assert_eq!(first_mb_in_slice(&[NAL_SLICE_NON_IDR, 0x01]), None);
     }
 
     #[test]
