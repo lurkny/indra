@@ -23,6 +23,7 @@ use std::fmt;
 
 use bytes::{Bytes, BytesMut};
 use iroh_base::EndpointId;
+use mpeg4_audio_const::{AudioObjectType, ChannelConfiguration, SamplingFrequencyIndex};
 use serde::{Deserialize, Serialize};
 use zerocopy::{BigEndian, FromBytes, Immutable, IntoBytes, KnownLayout, U32, U64, Unaligned};
 
@@ -267,17 +268,27 @@ impl AudioConfig {
         let &[first, second] = self.asc.as_slice() else {
             return Err(FrameError::Codec);
         };
-        let object_type = first >> 3;
-        let rate_index = usize::from(((first & 7) << 1) | (second >> 7));
-        let channels = match (second >> 3) & 15 {
-            count @ 1..=6 => count,
-            7 => 8,
+        let object_type = AudioObjectType::try_from(first >> 3).map_err(|_| FrameError::Codec)?;
+        let rate = SamplingFrequencyIndex::try_from(((first & 7) << 1) | (second >> 7))
+            .ok()
+            .and_then(|index| index.freq())
+            .ok_or(FrameError::Codec)?;
+        let channels = match ChannelConfiguration::try_from((second >> 3) & 15)
+            .map_err(|_| FrameError::Codec)?
+        {
+            ChannelConfiguration::MONO => 1,
+            ChannelConfiguration::STEREO => 2,
+            ChannelConfiguration::THREE => 3,
+            ChannelConfiguration::FOUR => 4,
+            ChannelConfiguration::FIVE => 5,
+            ChannelConfiguration::FIVE_ONE => 6,
+            ChannelConfiguration::SEVEN_ONE => 8,
             _ => return Err(FrameError::Codec),
         };
-        if object_type != 2
+        if object_type != AudioObjectType::AAC_LC
             || second & 7 != 0
             || self.sample_rate > u32::from(u16::MAX)
-            || Self::SAMPLE_RATES.get(rate_index) != Some(&self.sample_rate)
+            || self.sample_rate != rate
             || self.channels != channels
         {
             return Err(FrameError::Codec);

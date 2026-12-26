@@ -6,15 +6,30 @@
 //!
 //! [`AuSplitter`]: crate::annexb::AuSplitter
 
-use std::collections::HashMap;
+use std::fmt;
 
+use adts_reader::{
+    AdtsHeader, AdtsHeaderError, AudioObjectType, ChannelConfiguration, SamplingFrequencyIndex,
+};
 use bytes::{Buf, Bytes, BytesMut};
+use mpeg2ts_reader::StreamType;
+use mpeg2ts_reader::packet::{ContinuityCounter, Packet};
+use mpeg2ts_reader::pes::{PesContents, PesError, PesHeader, PesLength, PtsDts};
+use mpeg2ts_reader::psi::pat::{PAT_PID, PatSection, ProgramDescriptor};
+use mpeg2ts_reader::psi::pmt::PmtSection;
+use mpeg2ts_reader::psi::{
+    BufferSectionSyntaxParser, CrcCheckWholeSectionSyntaxPayloadParser, CurrentNext,
+    SectionCommonHeader, SectionPacketConsumer, SectionSyntaxSectionProcessor, TableSyntaxHeader,
+    WholeSectionSyntaxPayloadParser,
+};
 use tracing::warn;
 
 use indra_core::stream::{AudioConfig, MAX_FRAME_LEN};
 
-const TS_PACKET_LEN: usize = 188;
-const TS_SYNC: u8 = 0x47;
+const TS_PACKET_LEN: usize = Packet::SIZE;
+const TS_SYNC: u8 = Packet::SYNC_BYTE;
+const PSI_HEADER_LEN: usize = SectionCommonHeader::SIZE + TableSyntaxHeader::SIZE;
+const PSI_CRC_LEN: usize = 4;
 
 /// Offset of the third sync byte in a packet-aligned stream.
 pub const TS_DETECT_LEN: usize = TS_PACKET_LEN * 2;
@@ -22,9 +37,9 @@ pub const TS_DETECT_LEN: usize = TS_PACKET_LEN * 2;
 /// Checks the sync byte of the first three packets after buffering four packets.
 pub fn looks_like_ts(buf: &[u8]) -> bool {
     buf.len() >= TS_DETECT_LEN * 2
-        && buf[0] == TS_SYNC
-        && buf[TS_PACKET_LEN] == TS_SYNC
-        && buf[TS_DETECT_LEN] == TS_SYNC
+        && Packet::is_sync_byte(buf[0])
+        && Packet::is_sync_byte(buf[TS_PACKET_LEN])
+        && Packet::is_sync_byte(buf[TS_DETECT_LEN])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,23 +70,24 @@ struct PendingPes {
 impl PendingPes {
     /// Starts a PES if the first transport packet contains a complete header.
     fn from_payload(stream: PesStream, payload: &[u8]) -> Option<Self> {
-        let (header, body) = payload.split_first_chunk::<9>()?;
-        if !header.starts_with(&[0, 0, 1]) {
+        let header = PesHeader::from_bytes(payload)?;
+        let PesContents::Parsed(Some(parsed)) = header.contents() else {
+            return None;
+        };
+        let pts_90k = match parsed.pts_dts() {
+            Ok(PtsDts::PtsOnly(Ok(pts)) | PtsDts::Both { pts: Ok(pts), .. }) => Some(pts.value()),
+            Err(PesError::FieldNotPresent) => None,
+            _ => return None,
+        };
+        let data = parsed.payload();
+        let optional_header_len = payload.len() - 6 - data.len();
+        let expected_len = match header.pes_packet_length() {
+            PesLength::Unbounded => None,
+            PesLength::Bounded(len) => usize::from(len.get()).checked_sub(optional_header_len),
+        };
+        if matches!(header.pes_packet_length(), PesLength::Bounded(_)) && expected_len.is_none() {
             return None;
         }
-        let pts_90k = if header[7] & 0x80 != 0 {
-            body.first_chunk().map(parse_pts)
-        } else {
-            None
-        };
-        let header_len = usize::from(header[8]);
-        let data = body.get(header_len..)?;
-        // A zero PES packet length leaves the payload size unspecified.
-        let declared_len = usize::from(u16::from_be_bytes([header[4], header[5]]));
-        let expected_len = match declared_len {
-            0 => None,
-            len => Some(len.checked_sub(3 + header_len)?),
-        };
         let len = expected_len.map_or(data.len(), |len| len.min(data.len()));
         Some(Self {
             stream,
@@ -93,69 +109,134 @@ impl PendingPes {
     }
 }
 
-/// Reassembles bounded PSI sections, including pointer-field continuations.
-#[derive(Debug, Default)]
-struct Sections {
-    buf: Vec<u8>,
+type PsiConsumer<P> = SectionPacketConsumer<
+    SectionSyntaxSectionProcessor<
+        BufferSectionSyntaxParser<CrcCheckWholeSectionSyntaxPayloadParser<P>>,
+    >,
+>;
+
+fn new_psi_consumer<P: WholeSectionSyntaxPayloadParser>(parser: P) -> PsiConsumer<P> {
+    SectionPacketConsumer::new(SectionSyntaxSectionProcessor::new(
+        BufferSectionSyntaxParser::new(CrcCheckWholeSectionSyntaxPayloadParser::new(parser)),
+    ))
 }
 
-impl Sections {
-    fn feed(&mut self, start: bool, payload: &[u8]) -> Vec<Vec<u8>> {
-        let mut sections = Vec::new();
-        let payload = if start {
-            let Some((&pointer, rest)) = payload.split_first() else {
-                return sections;
-            };
-            let Some((tail, rest)) = rest.split_at_checked(usize::from(pointer)) else {
-                self.buf.clear();
-                return sections;
-            };
-            if !self.buf.is_empty() {
-                self.append(tail, &mut sections);
-            }
-            self.buf.clear();
-            rest
-        } else {
-            if self.buf.is_empty() {
-                return sections;
-            }
-            payload
-        };
-        self.append(payload, &mut sections);
-        sections
-    }
+struct PatHandler;
 
-    fn append(&mut self, payload: &[u8], sections: &mut Vec<Vec<u8>>) {
-        self.buf.extend_from_slice(payload);
-        while let Some(length) = section_length(&self.buf) {
-            let size = 3 + length;
-            if self.buf[0] == 0xff || !(7..=1024).contains(&size) {
-                self.buf.clear();
-                break;
+impl WholeSectionSyntaxPayloadParser for PatHandler {
+    type Context = Option<u16>;
+
+    fn section<'a>(
+        &mut self,
+        discovered_pmt: &mut Self::Context,
+        header: &SectionCommonHeader,
+        table_syntax_header: &TableSyntaxHeader<'a>,
+        data: &'a [u8],
+    ) {
+        if header.table_id != 0x00
+            || table_syntax_header.current_next_indicator() != CurrentNext::Current
+        {
+            return;
+        }
+        let Some(body) = data.get(PSI_HEADER_LEN..data.len().saturating_sub(PSI_CRC_LEN)) else {
+            return;
+        };
+        for entry in PatSection::new(body).programs() {
+            if let ProgramDescriptor::Program { pid, .. } = entry {
+                *discovered_pmt = Some(u16::from(pid));
+                return;
             }
-            if self.buf.len() < size {
-                break;
-            }
-            sections.push(self.buf.drain(..size).collect());
         }
     }
+}
+
+struct PmtHandler;
+
+impl WholeSectionSyntaxPayloadParser for PmtHandler {
+    type Context = Option<(Option<u16>, Option<u16>)>;
+
+    fn section<'a>(
+        &mut self,
+        discovered_streams: &mut Self::Context,
+        header: &SectionCommonHeader,
+        table_syntax_header: &TableSyntaxHeader<'a>,
+        data: &'a [u8],
+    ) {
+        if header.table_id != 0x02
+            || table_syntax_header.current_next_indicator() != CurrentNext::Current
+        {
+            return;
+        }
+        let Some(body) = data.get(PSI_HEADER_LEN..data.len().saturating_sub(PSI_CRC_LEN)) else {
+            return;
+        };
+        let Ok(pmt) = PmtSection::from_bytes(body) else {
+            return;
+        };
+        let mut video = None;
+        let mut audio = None;
+        for stream in pmt.streams() {
+            let pid = u16::from(stream.elementary_pid());
+            match stream.stream_type() {
+                StreamType::H264 if video.is_none() => video = Some(pid),
+                StreamType::ADTS if audio.is_none() => audio = Some(pid),
+                _ => {}
+            }
+        }
+        *discovered_streams = Some((video, audio));
+    }
+}
+
+struct PidContinuity {
+    pid: u16,
+    cc: ContinuityCounter,
+    packet: [u8; TS_PACKET_LEN],
 }
 
 /// Incremental MPEG-TS demuxer: PAT/PMT PID discovery and PES
 /// reassembly. Garbage between packets is skipped; the resync warning
 /// logs once.
-#[derive(Debug, Default)]
 pub struct TsDemuxer {
     buf: BytesMut,
-    pat_sections: Sections,
-    pmt_sections: Sections,
-    continuity: HashMap<u16, (u8, Vec<u8>)>,
+    pat_sections: PsiConsumer<PatHandler>,
+    pmt_sections: PsiConsumer<PmtHandler>,
+    continuity: [Option<PidContinuity>; 4],
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
     pending_video: Option<PendingPes>,
     pending_audio: Option<PendingPes>,
     resync_logged: bool,
+}
+
+impl Default for TsDemuxer {
+    fn default() -> Self {
+        Self {
+            buf: BytesMut::new(),
+            pat_sections: new_psi_consumer(PatHandler),
+            pmt_sections: new_psi_consumer(PmtHandler),
+            continuity: [None, None, None, None],
+            pmt_pid: None,
+            video_pid: None,
+            audio_pid: None,
+            pending_video: None,
+            pending_audio: None,
+            resync_logged: false,
+        }
+    }
+}
+
+impl fmt::Debug for TsDemuxer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsDemuxer")
+            .field("pmt_pid", &self.pmt_pid)
+            .field("video_pid", &self.video_pid)
+            .field("audio_pid", &self.audio_pid)
+            .field("pending_video", &self.pending_video)
+            .field("pending_audio", &self.pending_audio)
+            .field("resync_logged", &self.resync_logged)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TsDemuxer {
@@ -166,7 +247,7 @@ impl TsDemuxer {
         let mut events = Vec::new();
 
         while let Some(&first) = self.buf.first() {
-            if first != TS_SYNC {
+            if !Packet::is_sync_byte(first) {
                 if !self.resync_logged {
                     warn!("TS sync lost; dropping bytes to next sync");
                     self.resync_logged = true;
@@ -179,11 +260,11 @@ impl TsDemuxer {
                 self.buf.advance(skip);
                 continue;
             }
-            if self.buf.len() < TS_PACKET_LEN {
+            let Some(&raw) = self.buf.first_chunk::<TS_PACKET_LEN>() else {
                 break;
-            }
-            let packet = self.buf.split_to(TS_PACKET_LEN);
-            self.handle_packet(&packet, &mut events);
+            };
+            self.buf.advance(TS_PACKET_LEN);
+            self.handle_packet(&raw, &mut events);
         }
         events
     }
@@ -197,78 +278,133 @@ impl TsDemuxer {
             .collect()
     }
 
-    fn handle_packet(&mut self, packet: &[u8], events: &mut Vec<PesPayload>) {
-        debug_assert_eq!(packet.len(), TS_PACKET_LEN);
-        let pusi = packet[1] & 0x40 != 0;
-        let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
-        let afc = (packet[3] >> 4) & 0x03;
-        let mut idx = 4;
-        if afc == 0 {
-            return; // reserved/invalid
-        }
-        if afc >= 2 {
-            // Adaptation field present: length byte + that many bytes.
-            idx += 1 + usize::from(packet[4]);
-            if afc == 2 {
-                if idx <= TS_PACKET_LEN && packet[4] > 0 && packet[5] & 0x80 != 0 {
-                    self.reset_pid(pid);
-                    self.continuity.remove(&pid);
-                }
-                return; // adaptation only, no payload
-            }
-        }
-        if idx > TS_PACKET_LEN {
+    fn handle_packet(&mut self, raw: &[u8; TS_PACKET_LEN], events: &mut Vec<PesPayload>) {
+        let packet = Packet::new(raw);
+        let pid = packet.pid();
+        let raw_pid = u16::from(pid);
+        let ac = packet.adaptation_control();
+        if !ac.has_payload() && !ac.has_adaptation_field() {
             return;
         }
-        if pid != 0
-            && Some(pid) != self.pmt_pid
-            && Some(pid) != self.video_pid
-            && Some(pid) != self.audio_pid
+        if !ac.has_payload() {
+            if packet
+                .adaptation_field()
+                .is_some_and(|af| af.discontinuity_indicator())
+            {
+                self.reset_pid(raw_pid);
+                self.remove_continuity(raw_pid);
+            }
+            return;
+        }
+        let Some(payload) = packet.payload() else {
+            return;
+        };
+        if pid != PAT_PID
+            && Some(raw_pid) != self.pmt_pid
+            && Some(raw_pid) != self.video_pid
+            && Some(raw_pid) != self.audio_pid
         {
             return;
         }
-        let cc = packet[3] & 0x0f;
-        let discontinuity = afc == 3 && packet[4] > 0 && packet[5] & 0x80 != 0;
-        let invalid = packet[1] & 0x80 != 0 || packet[3] & 0xc0 != 0;
-        if let Some((previous, bytes)) = self.continuity.get(&pid) {
-            if !discontinuity && *previous == cc && bytes == packet {
+
+        let cc = packet.continuity_counter();
+        let discontinuity = packet
+            .adaptation_field()
+            .is_some_and(|af| af.discontinuity_indicator());
+        let invalid = packet.transport_error_indicator()
+            || packet.transport_scrambling_control().is_scrambled();
+        if let Some(previous) = self.continuity_for(raw_pid) {
+            if !discontinuity && previous.cc == cc && &previous.packet == raw {
                 return;
             }
-            if discontinuity || invalid || cc != (previous + 1) % 16 {
-                self.reset_pid(pid);
+            if discontinuity || invalid || !cc.follows(previous.cc) {
+                self.reset_pid(raw_pid);
             }
         }
         if invalid {
-            self.reset_pid(pid);
+            self.reset_pid(raw_pid);
             return;
         }
-        self.continuity.insert(pid, (cc, packet.to_vec()));
-        let payload = &packet[idx..];
-        if payload.is_empty() {
-            return;
-        }
+        self.record_continuity(raw_pid, cc, raw);
 
-        if pid == 0 {
-            for section in self.pat_sections.feed(pusi, payload) {
-                self.handle_pat(&section);
+        if pid == PAT_PID {
+            let mut discovered_pmt = None;
+            self.pat_sections.consume(&mut discovered_pmt, &packet);
+            if let Some(pmt_pid) = discovered_pmt {
+                self.apply_pmt_pid(pmt_pid);
             }
-        } else if Some(pid) == self.pmt_pid {
-            for section in self.pmt_sections.feed(pusi, payload) {
-                self.handle_pmt(&section);
+        } else if Some(raw_pid) == self.pmt_pid {
+            let mut discovered_streams = None;
+            self.pmt_sections.consume(&mut discovered_streams, &packet);
+            if let Some((video, audio)) = discovered_streams {
+                self.apply_streams(video, audio);
             }
-        } else if Some(pid) == self.video_pid {
-            self.handle_pes(PesStream::Video, pusi, payload, events);
-        } else if Some(pid) == self.audio_pid {
-            self.handle_pes(PesStream::Audio, pusi, payload, events);
+        } else if Some(raw_pid) == self.video_pid {
+            self.handle_pes(
+                PesStream::Video,
+                packet.payload_unit_start_indicator(),
+                payload,
+                events,
+            );
+        } else if Some(raw_pid) == self.audio_pid {
+            self.handle_pes(
+                PesStream::Audio,
+                packet.payload_unit_start_indicator(),
+                payload,
+                events,
+            );
+        }
+    }
+
+    fn continuity_for(&self, pid: u16) -> Option<&PidContinuity> {
+        self.continuity
+            .iter()
+            .flatten()
+            .find(|entry| entry.pid == pid)
+    }
+
+    fn record_continuity(&mut self, pid: u16, cc: ContinuityCounter, raw: &[u8; TS_PACKET_LEN]) {
+        if let Some(entry) = self
+            .continuity
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.pid == pid)
+        {
+            entry.cc = cc;
+            entry.packet = *raw;
+            return;
+        }
+        if let Some(slot) = self.continuity.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(PidContinuity {
+                pid,
+                cc,
+                packet: *raw,
+            });
+        }
+    }
+
+    fn remove_continuity(&mut self, pid: u16) {
+        for slot in &mut self.continuity {
+            if slot.as_ref().is_some_and(|entry| entry.pid == pid) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn retain_continuity(&mut self, keep: impl Fn(u16) -> bool) {
+        for slot in &mut self.continuity {
+            if slot.as_ref().is_some_and(|entry| !keep(entry.pid)) {
+                *slot = None;
+            }
         }
     }
 
     fn reset_pid(&mut self, pid: u16) {
-        if pid == 0 {
-            self.pat_sections.buf.clear();
+        if pid == u16::from(PAT_PID) {
+            self.pat_sections = new_psi_consumer(PatHandler);
         }
         if Some(pid) == self.pmt_pid {
-            self.pmt_sections.buf.clear();
+            self.pmt_sections = new_psi_consumer(PmtHandler);
         }
         if Some(pid) == self.video_pid {
             self.pending_video = None;
@@ -278,59 +414,19 @@ impl TsDemuxer {
         }
     }
 
-    fn handle_pat(&mut self, section: &[u8]) {
-        let Some(section) = table_section(section, 0) else {
-            return;
-        };
-        let Some(entries) = section.get(8..) else {
-            return;
-        };
-        for entry in entries.as_chunks::<4>().0 {
-            let program_number = u16::from_be_bytes([entry[0], entry[1]]);
-            if program_number == 0 {
-                continue; // network PID entry
-            }
-            let pmt_pid = (u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]);
-            if self.pmt_pid != Some(pmt_pid) {
-                self.pmt_pid = Some(pmt_pid);
-                self.pmt_sections.buf.clear();
-                self.continuity.retain(|pid, _| *pid == 0);
-                self.video_pid = None;
-                self.audio_pid = None;
-                self.pending_video = None;
-                self.pending_audio = None;
-            }
-            return; // first program is enough
+    fn apply_pmt_pid(&mut self, pmt_pid: u16) {
+        if self.pmt_pid != Some(pmt_pid) {
+            self.pmt_pid = Some(pmt_pid);
+            self.pmt_sections = new_psi_consumer(PmtHandler);
+            self.retain_continuity(|pid| pid == u16::from(PAT_PID));
+            self.video_pid = None;
+            self.audio_pid = None;
+            self.pending_video = None;
+            self.pending_audio = None;
         }
     }
 
-    fn handle_pmt(&mut self, section: &[u8]) {
-        let Some(section) = table_section(section, 2) else {
-            return;
-        };
-        let Some(program_info_len_bytes) = section.get(10..12) else {
-            return;
-        };
-        let program_info_len = (usize::from(program_info_len_bytes[0] & 0x0f) << 8)
-            | usize::from(program_info_len_bytes[1]);
-        let Some(mut rest) = section.get(12 + program_info_len..) else {
-            return;
-        };
-        let mut video = None;
-        let mut audio = None;
-        while rest.len() >= 5 {
-            let pid = (u16::from(rest[1] & 0x1f) << 8) | u16::from(rest[2]);
-            let es_info_len = (usize::from(rest[3] & 0x0f) << 8) | usize::from(rest[4]);
-            let Some(next) = rest.get(5 + es_info_len..) else {
-                return;
-            };
-            match rest[0] {
-                0x1b if video.is_none() => video = Some(pid),
-                0x0f if audio.is_none() => audio = Some(pid),
-                _ => {}
-            }
-            rest = next;
-        }
+    fn apply_streams(&mut self, video: Option<u16>, audio: Option<u16>) {
         if video != self.video_pid {
             self.pending_video = None;
         }
@@ -339,8 +435,12 @@ impl TsDemuxer {
         }
         self.video_pid = video;
         self.audio_pid = audio;
-        self.continuity.retain(|pid, _| {
-            *pid == 0 || Some(*pid) == self.pmt_pid || Some(*pid) == video || Some(*pid) == audio
+        let pmt_pid = self.pmt_pid;
+        self.retain_continuity(|pid| {
+            pid == u16::from(PAT_PID)
+                || Some(pid) == pmt_pid
+                || Some(pid) == video
+                || Some(pid) == audio
         });
     }
 
@@ -382,30 +482,6 @@ impl TsDemuxer {
     }
 }
 
-/// Parses a 33-bit PTS from its 5-byte PES encoding (90 kHz).
-fn parse_pts(b: &[u8; 5]) -> u64 {
-    (u64::from(b[0] >> 1 & 0x07) << 30)
-        | (u64::from(b[1]) << 22)
-        | (u64::from(b[2] >> 1 & 0x7f) << 15)
-        | (u64::from(b[3]) << 7)
-        | u64::from(b[4] >> 1)
-}
-
-/// The section includes a three-byte prefix and a trailing four-byte CRC.
-fn table_section(section: &[u8], table_id: u8) -> Option<&[u8]> {
-    if section.first()? != &table_id {
-        return None;
-    }
-    let end = (3 + section_length(section)?).checked_sub(4)?;
-    section.get(..end)
-}
-
-/// Reads the 12-bit `section_length` field of a PSI section (bytes 1..3).
-fn section_length(section: &[u8]) -> Option<usize> {
-    let b = section.get(1..3)?;
-    Some((usize::from(b[0] & 0x0f) << 8) | usize::from(b[1]))
-}
-
 /// A configuration change precedes the first frame that uses it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdtsEvent {
@@ -417,9 +493,9 @@ pub enum AdtsEvent {
 #[derive(Debug, Default)]
 pub struct AdtsSplitter {
     buf: BytesMut,
-    /// (profile, `sampling_frequency_index`, channels) of the last header
-    /// seen; the config is rebuilt only when this changes.
-    config_key: Option<(u8, u8, u8)>,
+    /// (`sampling_frequency_index`, `channel_configuration`) of the last AAC-LC
+    /// header seen; the config is rebuilt only when this changes.
+    config_key: Option<(SamplingFrequencyIndex, ChannelConfiguration)>,
 }
 
 impl AdtsSplitter {
@@ -433,59 +509,77 @@ impl AdtsSplitter {
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while self.buf.len() >= 2 {
-            // ADTS starts with 12 sync bits.
-            if self.buf[0] != 0xff || self.buf[1] & 0xf0 != 0xf0 {
+        while !self.buf.is_empty() {
+            if self.buf[0] != 0xff || (self.buf.len() >= 2 && self.buf[1] & 0xf0 != 0xf0) {
                 self.buf.advance(1);
                 continue;
             }
-            if self.buf.len() < 7 {
-                break;
-            }
-            let protection_absent = self.buf[1] & 0x01 != 0;
-            let profile = self.buf[2] >> 6;
-            let sfi = (self.buf[2] >> 2) & 0x0f;
-            let channels = ((self.buf[2] & 0x01) << 2) | (self.buf[3] >> 6);
-            let frame_len = (usize::from(self.buf[3] & 0x03) << 11)
-                | (usize::from(self.buf[4]) << 3)
-                | usize::from(self.buf[5] >> 5);
-            let header_len = if protection_absent { 7 } else { 9 };
-            if profile != 1
-                || !(2..AudioConfig::SAMPLE_RATES.len()).contains(&usize::from(sfi))
-                || !(1..=7).contains(&channels)
-                || self.buf[6] & 3 != 0
-                || frame_len < header_len
+            let header = match AdtsHeader::from_bytes(&self.buf) {
+                Ok(header) => header,
+                Err(AdtsHeaderError::NotEnoughData { .. }) => break,
+                Err(
+                    AdtsHeaderError::BadSyncWord(_)
+                    | AdtsHeaderError::BadFrameLength { .. }
+                    | AdtsHeaderError::BadSamplingFrequency(_),
+                ) => {
+                    self.buf.advance(1);
+                    continue;
+                }
+            };
+
+            let sfi = header.sampling_frequency();
+            let channel_config = header.channel_configuration();
+            let channels = match channel_config {
+                ChannelConfiguration::MONO => 1,
+                ChannelConfiguration::STEREO => 2,
+                ChannelConfiguration::THREE => 3,
+                ChannelConfiguration::FOUR => 4,
+                ChannelConfiguration::FIVE => 5,
+                ChannelConfiguration::FIVE_ONE => 6,
+                ChannelConfiguration::SEVEN_ONE => 8,
+                _ => {
+                    self.buf.advance(1);
+                    continue;
+                }
+            };
+            let Some(sample_rate) = sfi.freq().filter(|&rate| rate <= u32::from(u16::MAX)) else {
+                self.buf.advance(1);
+                continue;
+            };
+            if header.audio_object_type() != AudioObjectType::AAC_LC
+                || header.number_of_raw_data_blocks_in_frame() != 1
             {
                 self.buf.advance(1);
                 continue;
             }
-            if self.buf.len() < frame_len {
+
+            let frame_len = usize::from(header.frame_length());
+            let Ok(payload) = header.payload() else {
                 break; // wait for the rest of the frame
-            }
+            };
+            let payload_len = payload.len();
             let frame = self.buf.split_to(frame_len).freeze();
-            if frame_len == header_len {
+            if payload_len == 0 {
                 continue;
             }
 
-            // Derive/refresh the AudioSpecificConfig (ISO/IEC 14496-3):
-            // audioObjectType = ADTS profile + 1. The config is fully
-            // determined by (profile, sfi, channels), so rebuild it only
-            // when those change instead of allocating one per frame.
-            let key = (profile, sfi, channels);
+            let key = (sfi, channel_config);
             if self.config_key != Some(key) {
                 self.config_key = Some(key);
-                let object_type = profile + 1;
+                let object_type = u8::from(AudioObjectType::AAC_LC);
+                let rate_index = u8::from(sfi);
+                let channel_index = u8::from(channel_config);
                 let asc = vec![
-                    (object_type << 3) | (sfi >> 1),
-                    ((sfi & 0x01) << 7) | (channels << 3),
+                    (object_type << 3) | (rate_index >> 1),
+                    ((rate_index & 0x01) << 7) | (channel_index << 3),
                 ];
                 events.push(AdtsEvent::Config(AudioConfig {
                     asc,
-                    sample_rate: AudioConfig::SAMPLE_RATES[usize::from(sfi)],
-                    channels: if channels == 7 { 8 } else { channels },
+                    sample_rate,
+                    channels,
                 }));
             }
-            events.push(AdtsEvent::Frame(frame.slice(header_len..)));
+            events.push(AdtsEvent::Frame(frame.slice(frame_len - payload_len..)));
         }
         events
     }
@@ -493,6 +587,9 @@ impl AdtsSplitter {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use mpeg2ts_reader::mpegts_crc;
+    use mpeg2ts_reader::pes::Timestamp;
+
     use super::*;
 
     #[test]
@@ -511,6 +608,15 @@ pub(crate) mod tests {
         demux.feed(&second);
         assert_eq!(demux.video_pid, Some(0x101));
         assert_eq!(demux.audio_pid, Some(0x102));
+    }
+
+    #[test]
+    fn psi_sections_with_corrupt_crc_are_rejected() {
+        let mut corrupt_pat = pat(PMT_PID);
+        *corrupt_pat.last_mut().unwrap() ^= 0xff;
+        let mut demux = TsDemuxer::default();
+        demux.feed(&corrupt_pat);
+        assert_eq!(demux.pmt_pid, None);
     }
 
     #[test]
@@ -601,7 +707,8 @@ pub(crate) mod tests {
             (0xe0 | (pmt_pid >> 8)) as u8,
             pmt_pid as u8,
         ];
-        section.extend([0; 4]); // CRC (unchecked)
+        let crc = mpegts_crc::sum32(&section[1..]);
+        section.extend_from_slice(&crc.to_be_bytes());
         ts_packet(0, true, &section)
     }
 
@@ -622,9 +729,9 @@ pub(crate) mod tests {
             body.push(0xf0);
             body.push(0x00);
         }
-        body.extend([0; 4]); // CRC
-        let section_len = (body.len() - 4) as u8;
-        body[3] = section_len;
+        body[3] = body.len() as u8;
+        let crc = mpegts_crc::sum32(&body[1..]);
+        body.extend_from_slice(&crc.to_be_bytes());
         ts_packet(pmt_pid, true, &body)
     }
 
@@ -702,9 +809,8 @@ pub(crate) mod tests {
             let mut packet = packet.to_vec();
             let pid = (u16::from(packet[1] & 31) << 8) | u16::from(packet[2]);
             let cc = demux
-                .continuity
-                .get(&pid)
-                .map_or(0, |(cc, _)| (cc + 1) % 16);
+                .continuity_for(pid)
+                .map_or(0, |entry| (entry.cc.count() + 1) % 16);
             packet[3] = (packet[3] & 0xf0) | cc;
             output.extend(demux.feed(&packet));
         }
@@ -784,7 +890,10 @@ pub(crate) mod tests {
     #[test]
     fn pts_roundtrip() {
         for pts in [0, 1, 123_456_789, (1 << 33) - 1] {
-            assert_eq!(parse_pts(&pts_bytes(pts)), pts);
+            assert_eq!(
+                Timestamp::from_pts_bytes(&pts_bytes(pts)).unwrap().value(),
+                pts
+            );
         }
     }
 

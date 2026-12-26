@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 iroh-base = { workspace = true, features = ["key"] }
+mpeg4-audio-const.workspace = true
 serde.workspace = true
 postcard.workspace = true
 sha2.workspace = true
