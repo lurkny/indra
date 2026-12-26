@@ -17,6 +17,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use h264_reader::nal::sps::{Profile, SeqParameterSet};
 use h264_reader::nal::{NalHeader, UnitType};
 use h264_reader::rbsp::{BitReader, ByteReader};
+use memchr::memmem;
 use tracing::info;
 
 use indra_core::stream::{Codec, Frame, MAX_FRAME_LEN, Stream, StreamHeader};
@@ -91,19 +92,12 @@ pub(crate) fn nal_ranges(data: &[u8]) -> impl Iterator<Item = (usize, Range<usiz
 /// Finds the next Annex B start code (`00 00 01` or `00 00 00 01`) at or
 /// after `from`. Returns (offset, start-code length).
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                return Some((i, 3));
-            }
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                return Some((i, 4));
-            }
-        }
-        i += 1;
+    let pos = from + memmem::find(data.get(from..)?, &[0, 0, 1])?;
+    if pos > from && data[pos - 1] == 0 {
+        Some((pos - 1, 4))
+    } else {
+        Some((pos, 3))
     }
-    None
 }
 
 /// Reads `first_mb_in_slice` (the first `ue(v)` of the slice header) from a

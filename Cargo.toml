@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signa
 tokio-util = { version = "0.7", features = ["io"] }
 adts-reader = "0.4"
 h264-reader = "0.10"
+memchr = "2"
 mp4-atom = { version = "0.18", features = ["bytes"] }
 mpeg2ts-reader = "0.18"
 mpeg4-audio-const = "0.3"

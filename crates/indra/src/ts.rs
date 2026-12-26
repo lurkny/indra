@@ -12,6 +12,7 @@ use adts_reader::{
     AdtsHeader, AdtsHeaderError, AudioObjectType, ChannelConfiguration, SamplingFrequencyIndex,
 };
 use bytes::{Buf, Bytes, BytesMut};
+use memchr::memchr;
 use mpeg2ts_reader::StreamType;
 use mpeg2ts_reader::packet::{ContinuityCounter, Packet};
 use mpeg2ts_reader::pes::{PesContents, PesError, PesHeader, PesLength, PtsDts};
@@ -252,11 +253,7 @@ impl TsDemuxer {
                     warn!("TS sync lost; dropping bytes to next sync");
                     self.resync_logged = true;
                 }
-                let skip = self
-                    .buf
-                    .iter()
-                    .position(|&b| b == TS_SYNC)
-                    .unwrap_or(self.buf.len());
+                let skip = memchr(TS_SYNC, &self.buf).unwrap_or(self.buf.len());
                 self.buf.advance(skip);
                 continue;
             }
@@ -510,7 +507,12 @@ impl AdtsSplitter {
         let mut events = Vec::new();
 
         while !self.buf.is_empty() {
-            if self.buf[0] != 0xff || (self.buf.len() >= 2 && self.buf[1] & 0xf0 != 0xf0) {
+            if self.buf[0] != 0xff {
+                let skip = memchr(0xff, &self.buf).unwrap_or(self.buf.len());
+                self.buf.advance(skip);
+                continue;
+            }
+            if self.buf.len() >= 2 && self.buf[1] & 0xf0 != 0xf0 {
                 self.buf.advance(1);
                 continue;
             }

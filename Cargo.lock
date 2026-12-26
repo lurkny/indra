@@ -1652,6 +1652,7 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "iroh-ping",
  "iroh-tickets",
+ "memchr",
  "mp4-atom",
  "mpeg2ts-reader",
  "n0-future",

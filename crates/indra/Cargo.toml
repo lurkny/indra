@@ -25,6 +25,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 adts-reader.workspace = true
 h264-reader.workspace = true
+memchr.workspace = true
 mp4-atom.workspace = true
 mpeg2ts-reader.workspace = true
 srt-tokio.workspace = true
