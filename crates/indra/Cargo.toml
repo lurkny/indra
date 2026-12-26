@@ -30,6 +30,7 @@ memchr.workspace = true
 mp4-atom.workspace = true
 mpeg2ts-reader.workspace = true
 srt-tokio.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

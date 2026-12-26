@@ -24,6 +24,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 sha2 = "0.11"
+thiserror = "2"
 zerocopy = { version = "0.8", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "io-std", "io-util", "net"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

@@ -18,13 +18,11 @@
 //! Use [`parse_header`] to check the length before allocating a payload buffer.
 //! [`Frame::decode`] reuses the input buffer without copying the payload.
 
-use std::error::Error;
-use std::fmt;
-
 use bytes::{Bytes, BytesMut};
 use iroh_base::EndpointId;
 use mpeg4_audio_const::{AudioObjectType, ChannelConfiguration, SamplingFrequencyIndex};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use zerocopy::{BigEndian, FromBytes, Immutable, IntoBytes, KnownLayout, U32, U64, Unaligned};
 
 /// Maximum accepted frame payload size (16 MiB).
@@ -369,36 +367,27 @@ impl StreamSession {
 }
 
 /// A malformed frame, subscription request, or codec configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FrameError {
     /// The buffer does not yet hold a complete header or frame.
+    #[error("incomplete frame")]
     Incomplete,
     /// The announced payload length exceeds [`MAX_FRAME_LEN`].
+    #[error("payload length {len} exceeds {MAX_FRAME_LEN}")]
     TooLong {
         /// Announced payload size in bytes.
         len: usize,
     },
     /// Trailing bytes after the end of the frame.
+    #[error("{len} trailing bytes after frame")]
     Trailing {
         /// Number of extra bytes.
         len: usize,
     },
     /// The bytes are not valid (e.g. an invalid public key).
+    #[error("frame codec error")]
     Codec,
 }
-
-impl fmt::Display for FrameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Incomplete => write!(f, "incomplete frame"),
-            Self::TooLong { len } => write!(f, "payload length {len} exceeds {MAX_FRAME_LEN}"),
-            Self::Trailing { len } => write!(f, "{len} trailing bytes after frame"),
-            Self::Codec => write!(f, "frame codec error"),
-        }
-    }
-}
-
-impl Error for FrameError {}
 
 #[cfg(test)]
 mod tests {

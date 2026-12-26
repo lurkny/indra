@@ -1659,6 +1659,7 @@ dependencies = [
  "open",
  "serde",
  "srt-tokio",
+ "thiserror 2.0.19",
  "tikv-jemallocator",
  "tokio",
  "tokio-stream",
@@ -1677,6 +1678,7 @@ dependencies = [
  "postcard",
  "serde",
  "sha2",
+ "thiserror 2.0.19",
  "zerocopy",
 ]
 

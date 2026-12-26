@@ -16,8 +16,6 @@
 //! [`FrameSource`]: crate::source::FrameSource
 
 use std::collections::HashSet;
-use std::error::Error;
-use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use thiserror::Error;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -441,40 +440,12 @@ fn metadata_codec() -> LengthDelimitedCodec {
         .new_codec()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 enum WireFrameError {
-    Io(io::Error),
-    Frame(FrameError),
-}
-
-impl fmt::Display for WireFrameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(err) => err.fmt(f),
-            Self::Frame(err) => err.fmt(f),
-        }
-    }
-}
-
-impl Error for WireFrameError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            Self::Frame(err) => Some(err),
-        }
-    }
-}
-
-impl From<io::Error> for WireFrameError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<FrameError> for WireFrameError {
-    fn from(err: FrameError) -> Self {
-        Self::Frame(err)
-    }
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Frame(#[from] FrameError),
 }
 
 /// Decodes wire-encoded [`Frame`] slices without copying their payloads.
